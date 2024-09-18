@@ -4,6 +4,8 @@ import { getMoveSquares, Position } from "./utils/game";
 import { get, post } from "./utils/connect";
 import { setHistory } from "./utils/slices/board";
 import { useDispatch } from "react-redux";
+import { Allotment } from "allotment";
+import "allotment/dist/style.css";
 
 function App() {
     const dispatch = useDispatch();
@@ -80,32 +82,36 @@ function App() {
         return () => clearInterval(id);
     }, [countdown]);
 
-    const pv = PV.map((move: string, i: number) => <div key={i}>{move}</div>);
-
     return (
-        <div className="grid h-full grid-cols-[360px_1fr] sm:grid-cols-[520px_1fr]">
-            <div className="flex h-full items-center justify-center border-r border-black">
+        <Allotment vertical={true} defaultSizes={[3, 1]}>
+            <div className="flex h-full p-2">
                 <Board position={board} setCount={setCount} />
+                <div className="flex flex-col gap-2 px-2">
+                    <button
+                        onClick={reset}
+                        className="h-12 w-24 border border-black bg-gray-200 p-2 hover:bg-[lightsalmon]">
+                        リセット
+                    </button>
+                    <button
+                        onClick={getBestMove}
+                        className="h-12 w-24 border border-black bg-gray-200 p-2 hover:bg-[lightsalmon]">
+                        最善手
+                    </button>
+                </div>
             </div>
-            <div className="flex flex-col gap-2 p-2">
-                <button
-                    onClick={reset}
-                    className="h-12 w-24 border border-black bg-gray-200 p-2 hover:bg-[lightsalmon]">
-                    リセット
-                </button>
-                <button
-                    onClick={getBestMove}
-                    className="h-12 w-24 border border-black bg-gray-200 p-2 hover:bg-[lightsalmon]">
-                    最善手
-                </button>
-                <label>考慮時間(秒)</label>
-                <input ref={inputRef} className="w-16 border text-right" />
-                <div>{countdown.toFixed(1)}</div>
-                <div>評価値: {score}</div>
-                <div>読んだ手: {depth}</div>
-                <div className="h-80 w-24 overflow-y-scroll border border-black">{pv}</div>
+            <div className="flex h-full gap-2 bg-white p-2">
+                <div className="flex flex-col">
+                    <label>考慮時間(秒)</label>
+                    <input ref={inputRef} className="w-16 border text-right" />
+                    <div>{countdown.toFixed(1)}s</div>
+                    <div>評価値: {score}</div>
+                    <div>深さ: {depth}</div>
+                </div>
+                <div className="h-full grow">
+                    <div className="h-full w-full overflow-y-scroll border border-black">{PV.join(" ")}</div>
+                </div>
             </div>
-        </div>
+        </Allotment>
     );
 }
 

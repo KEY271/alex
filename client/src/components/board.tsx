@@ -16,9 +16,9 @@ class State {
     selected: number;
     movables: number[];
     side: number;
-    hand: number;
+    hand: PieceType;
 
-    constructor(selected: number, movables: number[], side: number, hand: number) {
+    constructor(selected: number, movables: number[], side: number, hand: PieceType) {
         this.selected = selected;
         this.movables = movables;
         this.side = side;
@@ -59,13 +59,12 @@ function Board(props: BoardProps) {
             let puttable =
                 side == Side.None && ((state.side == Side.Black && iy <= 4) || (state.side == Side.White && iy >= 3));
             if (state.side != Side.None) {
-                const hand =
-                    position.side == Side.Black
-                        ? position.hand_black[state.hand][0]
-                        : position.hand_white[state.hand][0];
+                const count =
+                    position.side == Side.Black ? position.hand_black[state.hand] : position.hand_white[state.hand];
                 if (
-                    hand == PieceType.Arrow &&
+                    state.hand == PieceType.Arrow &&
                     side == state.side &&
+                    count > 0 &&
                     (pt == PieceType.Archer0 || pt == PieceType.Archer1)
                 ) {
                     puttable = true;
@@ -103,34 +102,31 @@ function Board(props: BoardProps) {
                 if (puttable) {
                     const to = position.square(j);
                     const hand = position.side == Side.Black ? position.hand_black : position.hand_white;
-                    const typ = position.piece_mfen(hand[state.hand][0], position.side);
-                    if (hand[state.hand][0] == PieceType.Archer0) {
-                        const arrow = hand.filter((v) => v[0] == PieceType.Arrow);
-                        if (arrow.length == 1) {
-                            if (arrow[0][1] >= 2) {
-                                setPutCandidates([
-                                    ["0本", 0],
-                                    ["1本", 1],
-                                    ["2本", 2]
-                                ]);
-                            } else {
-                                setPutCandidates([
-                                    ["0本", 0],
-                                    ["1本", 1]
-                                ]);
-                            }
-                            setPutAction({
-                                fn: (res) => async () => {
-                                    setPutDialogOpen(false);
-                                    await post("move", { mfen: to + String.fromCharCode(typ.charCodeAt(0) + res) });
-                                    dispatch(setHistory([j]));
-                                    setState(new State(-1, [], Side.None, 0));
-                                    setCount((c) => c + 1);
-                                }
-                            });
-                            setPutDialogOpen(true);
-                            return;
+                    const typ = position.piece_mfen(state.hand, position.side);
+                    if (state.hand == PieceType.Archer0 && hand[PieceType.Arrow] > 0) {
+                        if (hand[PieceType.Arrow] >= 2) {
+                            setPutCandidates([
+                                ["0本", 0],
+                                ["1本", 1],
+                                ["2本", 2]
+                            ]);
+                        } else {
+                            setPutCandidates([
+                                ["0本", 0],
+                                ["1本", 1]
+                            ]);
                         }
+                        setPutAction({
+                            fn: (res) => async () => {
+                                setPutDialogOpen(false);
+                                await post("move", { mfen: to + String.fromCharCode(typ.charCodeAt(0) + res) });
+                                dispatch(setHistory([j]));
+                                setState(new State(-1, [], Side.None, 0));
+                                setCount((c) => c + 1);
+                            }
+                        });
+                        setPutDialogOpen(true);
+                        return;
                     }
                     await post("move", { mfen: to + typ });
                     dispatch(setHistory([j]));
@@ -160,9 +156,11 @@ function Board(props: BoardProps) {
                         data-selected={state.selected == j}
                         data-movable={state.movables.includes(j) || puttable}
                         data-history={history.includes(j)}
-                        className="flex h-full w-full select-none items-center justify-center border-red-500
-                            data-[rev=true]:rotate-180 data-[piece=true]:cursor-pointer data-[selected=true]:border-2
-                            data-[history=true]:bg-[lightsalmon] data-[movable=true]:bg-[darksalmon]">
+                        className="flex aspect-square h-full w-full select-none items-center justify-center border-2
+                            border-[bisque] data-[rev=true]:rotate-180 data-[piece=true]:cursor-pointer
+                            data-[history=true]:border-[lightsalmon] data-[movable=true]:border-[darksalmon]
+                            data-[selected=true]:border-red-500 data-[history=true]:bg-[lightsalmon]
+                            data-[movable=true]:bg-[darksalmon]">
                         {pt == PieceType.None ? <></> : <Piece pt={pt} demise={demise} />}
                     </div>
                 </div>
@@ -170,7 +168,7 @@ function Board(props: BoardProps) {
         });
     const file = [..."ABCDEFGH"].map((v, i) => {
         return (
-            <div key={i} className="flex h-[20px] w-[40px] select-none items-center justify-center sm:w-[60px]">
+            <div key={i} className="flex select-none items-center justify-center">
                 {v}
             </div>
         );
@@ -179,41 +177,67 @@ function Board(props: BoardProps) {
         .fill(0)
         .map((_, i) => {
             return (
-                <div key={i} className="flex h-[40px] w-[20px] select-none items-center justify-center sm:h-[60px]">
-                    {i + 1}
+                <div key={i} className="flex select-none items-center justify-center">
+                    {8 - i}
                 </div>
             );
         });
-    const hand = (side: Side) => (v: [PieceType, number], i: number) => {
-        const [pt, n] = v;
-        const count = n == 1 ? "" : n.toString();
-        const onClick = () => {
-            if (position.side == side) {
-                dispatch(setHistory([]));
-                setState(new State(-1, [], side, i));
+    const hand = (side: Side) => {
+        const hand = side == Side.Black ? position.hand_black : position.hand_white;
+        const pts = [
+            PieceType.Archer0,
+            PieceType.Arrow,
+            PieceType.Knight,
+            PieceType.General,
+            PieceType.Heavy,
+            PieceType.Light
+        ];
+        return pts.map((pt, i) => {
+            const n = hand[pt];
+            if (n == 0) {
+                const onClick = () => {
+                    if (position.side == side) {
+                        dispatch(setHistory([]));
+                        setState(new State(-1, [], Side.None, 0));
+                    }
+                };
+                return (
+                    <div key={i} onClick={onClick} className="flex w-fit">
+                        <div
+                            data-selected={side == state.side && i == state.hand}
+                            className="aspect-square h-full"></div>
+                        <div className="h-full w-5"></div>
+                    </div>
+                );
+            } else {
+                const count = n == 1 ? "" : n.toString();
+                const onClick = () => {
+                    if (position.side == side) {
+                        dispatch(setHistory([]));
+                        setState(new State(-1, [], side, pt));
+                    } else {
+                        dispatch(setHistory([]));
+                        setState(new State(-1, [], Side.None, 0));
+                    }
+                };
+                return (
+                    <div
+                        key={i}
+                        data-selected={side == state.side && pt == state.hand}
+                        className="flex w-fit cursor-pointer data-[selected=true]:bg-red-500"
+                        onClick={onClick}>
+                        <div className="aspect-square h-full border-2 border-transparent">
+                            <Piece pt={pt} demise={0} />
+                        </div>
+                        <div className="h-full w-5 text-base">{count}</div>
+                    </div>
+                );
             }
-        };
-        return (
-            <div
-                key={i}
-                data-turn={position.side == side}
-                className="flex select-none data-[turn=true]:cursor-pointer"
-                onClick={onClick}>
-                <div
-                    data-selected={side == state.side && i == state.hand}
-                    className="flex h-[40px] w-[40px] items-center justify-center border-2 border-transparent
-                        data-[selected=true]:border-red-500 sm:h-[60px] sm:w-[60px]">
-                    {pt == PieceType.None ? <></> : <Piece pt={pt} demise={0} />}
-                </div>
-                <div className="ml-[-4px] text-xs sm:ml-[-8px] sm:text-base">{count}</div>
-            </div>
-        );
+        });
     };
-    const hand_black = position.hand_black.map(hand(Side.Black));
-    const hand_white = position.hand_white.map(hand(Side.White));
-    const indicator = (side: Side) => {
+    const demise = (side: Side) => {
         let disabled = true;
-        if (position.side == side) {
+        if (position.side == side && position.demise[side - 1] < 2) {
             const search = position.demise[side - 1] % 2 == 0 ? PieceType.Prince : PieceType.King;
             for (let i = 0; i < 64; i++) {
                 const [pt, s] = position.piece_index(i);
@@ -227,24 +251,16 @@ function Board(props: BoardProps) {
             }
         }
         return (
-            <div
+            <button
                 data-rev={side == Side.White}
-                className="flex w-full select-none items-center justify-between gap-2 p-2 data-[rev=true]:rotate-180">
-                <div
-                    data-turn={position.side == side}
-                    className="data-[turn=true]:text-red-600 data-[turn=true]:underline">
-                    {side == Side.Black ? "先手" : "後手"}
-                </div>
-                <div>譲位回数: {position.demise[side - 1]}</div>
-                <button
-                    disabled={disabled}
-                    className="border border-black bg-gray-200 p-1 hover:[&:not([disabled])]:bg-[lightsalmon]"
-                    onClick={() => {
-                        setDemiseDialogOpen(true);
-                    }}>
-                    譲位
-                </button>
-            </div>
+                disabled={disabled}
+                className="border border-black bg-gray-200 p-1 data-[rev=true]:rotate-180
+                    hover:[&:not([disabled])]:bg-[lightsalmon]"
+                onClick={() => {
+                    setDemiseDialogOpen(true);
+                }}>
+                譲位
+            </button>
         );
     };
     return (
@@ -282,25 +298,45 @@ function Board(props: BoardProps) {
                 ]}
                 action={demiseAction}
             />
-            <div className="flex flex-col">
-                <div className="flex h-[40px] w-full rotate-180 gap-4">{hand_white}</div>
-                {indicator(Side.White)}
-                <div
-                    className="grid grid-cols-[20px_320px_20px] grid-rows-[20px_320px_20px]
-                        sm:grid-cols-[20px_480px_20px] sm:grid-rows-[20px_480px_20px]">
+            <div className="flex h-full w-fit gap-2">
+                <div className="flex h-full rotate-180 flex-col justify-end gap-1">
                     <div
-                        className="col-[2] row-[2] box-border grid h-[322px] w-[322px] grid-cols-[repeat(8,40px)]
-                            grid-rows-[repeat(8,40px)] border-l-2 border-t-2 border-black sm:h-[482px] sm:w-[482px]
-                            sm:grid-cols-[repeat(8,60px)] sm:grid-rows-[repeat(8,60px)]">
-                        {board}
+                        data-show={position.side == Side.White}
+                        className="rotate-180 border border-black bg-blue-700 text-center text-white
+                            data-[show=false]:hidden">
+                        後手番
                     </div>
-                    <div className="col-[2] row-[3] flex flex-row">{file}</div>
-                    <div className="col-[2] row-[1] flex rotate-180 flex-row-reverse">{file}</div>
-                    <div className="col-[1] row-[2] flex flex-col-reverse">{rank}</div>
-                    <div className="col-[3] row-[2] flex rotate-180 flex-col">{rank}</div>
+                    <div className="rotate-180 border border-black bg-white px-1">☖ 後手</div>
+                    {demise(Side.White)}
+                    <div className="grid h-[calc((100%-40px)/8*6)] w-fit grid-rows-6 bg-[goldenrod]">
+                        {hand(Side.White)}
+                    </div>
                 </div>
-                {indicator(Side.Black)}
-                <div className="flex h-[40px] w-full gap-4 text-xl">{hand_black}</div>
+                <div className="flex aspect-square h-full flex-col bg-[bisque]">
+                    <div className="grid h-5 w-full grid-cols-8 px-5">{file}</div>
+                    <div className="flex w-fit flex-grow">
+                        <div className="grid h-full w-5 grid-rows-8">{rank}</div>
+                        <div
+                            className="box-border grid aspect-square h-full flex-grow grid-cols-8 grid-rows-8 border-l-2
+                                border-t-2 border-black">
+                            {board}
+                        </div>
+                        <div className="grid h-full w-5 grid-rows-8">{rank}</div>
+                    </div>
+                    <div className="grid h-5 w-full grid-cols-8 px-5">{file}</div>
+                </div>
+                <div className="flex h-full flex-col justify-end gap-1">
+                    <div
+                        data-show={position.side == Side.Black}
+                        className="border border-black bg-blue-700 text-center text-white data-[show=false]:hidden">
+                        先手番
+                    </div>
+                    <div className="border border-black bg-white px-1">☗ 先手</div>
+                    {demise(Side.Black)}
+                    <div className="grid h-[calc((100%-40px)/8*6)] w-fit grid-rows-6 bg-[goldenrod]">
+                        {hand(Side.Black)}
+                    </div>
+                </div>
             </div>
         </>
     );

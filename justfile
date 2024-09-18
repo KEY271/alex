@@ -6,10 +6,10 @@ dev:
     npm run dev
 server:
     #!/bin/bash
-    cargo watch -x "run --bin alex-server -- --server-only"
+    cargo watch --ignore "client/" -x "run --bin alex-server -- --server-only"
 cli:
     #!/bin/bash
-    cargo watch -x "run --bin alex-cli"
+    cargo watch --ignore "client/" -x "run --bin alex-cli"
 build:
     #!/bin/bash
     cd client

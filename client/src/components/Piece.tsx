@@ -9,7 +9,7 @@ function piecename(pt: PieceType): string {
         case PieceType.Heavy:
             return "重";
         case PieceType.King:
-            return "玉";
+            return "王";
         case PieceType.Prince:
             return "子";
         case PieceType.General:
@@ -37,28 +37,29 @@ function Piece(props: PieceProps) {
     const name = piecename(pt);
     const crown =
         (pt == PieceType.King && demise % 2 == 0) || (pt == PieceType.Prince && demise % 2 == 1) ? (
-            <div
-                className="absolute left-[-16px] top-[-16px] h-[8px] w-[32px] bg-black
-                    [clip-path:polygon(0_100%,0_0,25%_30%,50%_0,75%_30%,100%_0,100%_100%)] sm:left-[-24px]
-                    sm:top-[-24px] sm:h-[14px] sm:w-[48px]">
+            <div className="absolute left-0 top-0 h-[30%] w-full px-1 pt-1">
                 <div
-                    className="h-full w-full bg-yellow-400
-                        [clip-path:polygon(2px_calc(100%-2px),2px_3px,25%_calc(30%+2px),50%_2px,75%_calc(30%+2px),calc(100%-2px)_3px,calc(100%-2px)_calc(100%-2px))]"></div>
+                    className="h-full w-full bg-black
+                        [clip-path:polygon(0_100%,0_0,25%_30%,50%_0,75%_30%,100%_0,100%_100%)]">
+                    <div
+                        className="h-full w-full bg-yellow-400
+                            [clip-path:polygon(2px_calc(100%-2px),2px_3px,25%_calc(30%+2px),50%_2px,75%_calc(30%+2px),calc(100%-2px)_3px,calc(100%-2px)_calc(100%-2px))]"></div>
+                </div>
             </div>
         ) : (
             <></>
         );
     return (
-        <div className="relative">
-            <div
-                className="absolute left-[-16px] top-[-16px] flex h-[32px] w-[32px] items-center justify-center bg-black
-                    [clip-path:polygon(50%_0,90%_15%,100%_100%,0_100%,10%_15%)] sm:left-[-24px] sm:top-[-24px]
-                    sm:h-[48px] sm:w-[48px]">
+        <div className="relative h-full w-full p-1">
+            <div className="h-full w-full bg-black p-[2px] [clip-path:polygon(50%_0,90%_15%,100%_100%,0_100%,10%_15%)]">
                 <div
-                    className="flex h-[28px] w-[28px] justify-center bg-[burlywood] pt-1 text-base
-                        [clip-path:polygon(50%_0,90%_15%,100%_100%,0_100%,10%_15%)] sm:h-[44px] sm:w-[44px] sm:pt-2
-                        sm:text-2xl">
-                    {name}
+                    className="flex h-full w-full items-center justify-center bg-[burlywood] pt-1 text-2xl
+                        [clip-path:polygon(50%_0,90%_15%,100%_100%,0_100%,10%_15%)]">
+                    <svg viewBox="0 0 30 30">
+                        <text x="50%" y="60%" dominantBaseline="middle" textAnchor="middle" fontSize="18">
+                            {name}
+                        </text>
+                    </svg>
                 </div>
             </div>
             {crown}

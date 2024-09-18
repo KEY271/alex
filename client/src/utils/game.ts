@@ -61,8 +61,8 @@ const getPieceType = (c: string) => {
 export class Position {
     board: Piece[];
     side: Side;
-    hand_black: [PieceType, number][];
-    hand_white: [PieceType, number][];
+    hand_black: number[];
+    hand_white: number[];
     demise: [number, number];
 
     constructor() {
@@ -70,8 +70,8 @@ export class Position {
             .fill(0)
             .map(() => [PieceType.None, Side.None]);
         this.side = Side.Black;
-        this.hand_black = [];
-        this.hand_white = [];
+        this.hand_black = Array(11).fill(0);
+        this.hand_white = Array(11).fill(0);
         this.demise = [0, 0];
     }
 
@@ -125,8 +125,8 @@ export class Position {
             throw new Error("invalid turn.");
         }
 
-        this.hand_black = [];
-        this.hand_white = [];
+        this.hand_black = Array(11).fill(0);
+        this.hand_white = Array(11).fill(0);
         if (s[2] != "-") {
             let i = 0;
             while (i < s[2].length) {
@@ -143,9 +143,9 @@ export class Position {
                     i += 1;
                 }
                 if (c.toUpperCase() == c) {
-                    this.hand_black.push([pt, n]);
+                    this.hand_black[pt] = n;
                 } else {
-                    this.hand_white.push([pt, n]);
+                    this.hand_white[pt] = n;
                 }
             }
         }
@@ -181,18 +181,22 @@ export class Position {
         res += this.side == Side.Black ? "b" : "w";
         res += " ";
         let hand = "";
-        for (const [pt, count] of this.hand_black) {
-            hand += this.piece_mfen(pt, Side.Black);
-            if (count >= 2) {
-                hand += count.toString();
+        this.hand_black.forEach((count, pt) => {
+            if (count > 0) {
+                hand += this.piece_mfen(pt as PieceType, Side.Black);
+                if (count >= 2) {
+                    hand += count.toString();
+                }
             }
-        }
-        for (const [pt, count] of this.hand_white) {
-            hand += this.piece_mfen(pt, Side.White);
-            if (count >= 2) {
-                hand += count.toString();
+        });
+        this.hand_white.forEach((count, pt) => {
+            if (count > 0) {
+                hand += this.piece_mfen(pt as PieceType, Side.White);
+                if (count >= 2) {
+                    hand += count.toString();
+                }
             }
-        }
+        });
         if (hand == "") {
             hand = "-";
         }
