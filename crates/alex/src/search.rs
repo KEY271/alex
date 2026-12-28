@@ -214,7 +214,9 @@ fn search_node(
         }
         if alpha >= beta {
             if position.checkers() == 0 && get_capture(mv) == PieceType::None {
-                context.ordering.record_quiet_cutoff(ply, mv);
+                context
+                    .ordering
+                    .record_quiet_cutoff(position.side, ply, depth, mv);
             }
             break;
         }

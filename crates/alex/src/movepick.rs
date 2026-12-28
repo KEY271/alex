@@ -3,7 +3,7 @@ use crate::movegen::GenType;
 use super::{
     movegen::MoveList,
     position::Position,
-    types::{get_capture, ExtMove, Move, MAX_PLY, PIECE_TYPE_NB},
+    types::{get_capture, ExtMove, Move, Side, MAX_PLY, PIECE_TYPE_NB, SIDE_NB},
 };
 
 enum Stage {
@@ -32,25 +32,42 @@ fn score_captures(moves: &mut [ExtMove]) {
     }
 }
 
+// The low 16 bits encode the squares, move type and crown transfer flag.
+const HISTORY_SIZE: usize = 1 << 16;
+
+fn history_index(side: Side, mv: Move) -> usize {
+    side as usize * HISTORY_SIZE + (mv as usize & (HISTORY_SIZE - 1))
+}
+
 pub(crate) struct MoveOrdering {
+    history: Vec<i32>,
     killers: [[Option<Move>; 2]; MAX_PLY],
 }
 
 impl MoveOrdering {
     pub(crate) fn new() -> Self {
         Self {
+            history: vec![0; SIDE_NB * HISTORY_SIZE],
             killers: [[None; 2]; MAX_PLY],
         }
     }
 
-    pub(crate) fn record_quiet_cutoff(&mut self, ply: usize, mv: Move) {
+    pub(crate) fn record_quiet_cutoff(&mut self, side: Side, ply: usize, depth: usize, mv: Move) {
+        let score = &mut self.history[history_index(side, mv)];
+        *score = score.saturating_add((depth * depth) as i32);
+
         let killers = &mut self.killers[ply];
         if killers[0] != Some(mv) {
             *killers = [Some(mv), killers[0]];
         }
     }
 
-    fn order_quiets(&self, moves: &mut [ExtMove], ply: usize) {
+    fn order_quiets(&self, moves: &mut [ExtMove], side: Side, ply: usize) {
+        for m in moves.iter_mut() {
+            m.score = self.history[history_index(side, m.mv)];
+        }
+        moves.sort_by_key(|m| -m.score);
+
         // Promote only killers generated in this position, most recent first.
         for &killer in self.killers[ply].iter().rev().flatten() {
             if let Some(index) = moves.iter().position(|m| m.mv == killer) {
@@ -155,7 +172,7 @@ impl MovePicker {
                     self.moves.size = 0;
                     self.moves.generate(position, GenType::NonCaptures);
                     if let Some((ordering, ply)) = ordering {
-                        ordering.order_quiets(self.moves.slice_mut(0), ply);
+                        ordering.order_quiets(self.moves.slice_mut(0), position.side, ply);
                     }
                     self.stage = Stage::Ordered;
                 }
@@ -195,14 +212,30 @@ mod tests {
         let mut order = MoveOrdering::new();
         let mut moves = [1, 2, 3].map(|mv| ExtMove { mv, score: 0 });
         for mv in [1, 3, 2, 2] {
-            order.record_quiet_cutoff(1, mv);
+            order.record_quiet_cutoff(Side::Black, 1, 1, mv);
         }
-        order.order_quiets(&mut moves, 2);
-        assert_eq!(moves.each_ref().map(|m| m.mv), [1, 2, 3]);
-        order.order_quiets(&mut moves, 1);
+        assert_eq!(order.killers[2], [None, None]);
+        assert_eq!(order.killers[1], [Some(2), Some(3)]);
+        order.order_quiets(&mut moves, Side::Black, 1);
         assert_eq!(moves.each_ref().map(|m| m.mv), [2, 3, 1]);
-        order.record_quiet_cutoff(1, 4);
-        order.order_quiets(&mut moves, 1);
+        order.record_quiet_cutoff(Side::Black, 1, 1, 4);
+        order.order_quiets(&mut moves, Side::Black, 1);
+        assert_eq!(moves.each_ref().map(|m| m.mv), [2, 3, 1]);
+    }
+
+    #[test]
+    fn history_rewards_depth_and_is_shared_only_with_the_same_side() {
+        let mut order = MoveOrdering::new();
+        let mut moves = [1, 2, 3].map(|mv| ExtMove { mv, score: 0 });
+        order.record_quiet_cutoff(Side::Black, 1, 3, 3);
+        order.record_quiet_cutoff(Side::Black, 1, 2, 2);
+        order.record_quiet_cutoff(Side::Black, 1, 2, 2);
+        order.order_quiets(&mut moves, Side::White, 2);
+        assert_eq!(moves.each_ref().map(|m| m.mv), [1, 2, 3]);
+        order.order_quiets(&mut moves, Side::Black, 3);
+        assert_eq!(moves.each_ref().map(|m| m.mv), [3, 2, 1]);
+        assert_eq!(moves.each_ref().map(|m| m.score), [9, 8, 0]);
+        order.order_quiets(&mut moves, Side::Black, 1);
         assert_eq!(moves.each_ref().map(|m| m.mv), [2, 3, 1]);
     }
 
