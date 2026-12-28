@@ -49,6 +49,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "alex-trainer"
+version = "0.1.0"
+dependencies = [
+ "alex",
+ "rand",
+ "rand_xoshiro",
+ "serde_json",
+]
+
+[[package]]
 name = "async-trait"
 version = "0.1.81"
 source = "registry+https://github.com/rust-lang/crates.io-index"

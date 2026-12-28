@@ -69,23 +69,28 @@ pub(crate) struct Table {
 
 impl Table {
     pub(crate) fn new() -> Self {
+        Self::with_slots(SLOTS)
+    }
+    pub(crate) fn with_slots(slots: usize) -> Self {
+        assert!(slots.is_power_of_two());
         Self {
-            entries: vec![None; SLOTS],
+            entries: vec![None; slots],
             occupied: 0,
         }
     }
 
     /// Fraction of occupied slots, in parts per thousand.
     pub(crate) fn hashfull(&self) -> usize {
-        self.occupied * 1000 / SLOTS
+        self.occupied * 1000 / self.entries.len()
     }
 
     pub(crate) fn probe(&self, key: u64) -> Option<Entry> {
-        self.entries[key as usize & (SLOTS - 1)].filter(|entry| entry.key == key)
+        self.entries[key as usize & (self.entries.len() - 1)].filter(|entry| entry.key == key)
     }
 
     pub(crate) fn store(&mut self, entry: Entry) {
-        let slot = &mut self.entries[entry.key as usize & (SLOTS - 1)];
+        let mask = self.entries.len() - 1;
+        let slot = &mut self.entries[entry.key as usize & mask];
         if let Some(old) = slot {
             if old.depth > entry.depth
                 || (old.key == entry.key && old.depth == entry.depth && old.bound == Bound::Exact)

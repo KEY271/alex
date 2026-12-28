@@ -12,25 +12,28 @@ use super::{
     types::{PieceType, Value, PIECE_TYPE_NB, SQUARE_NB},
 };
 
-//                                                 NONE  L    H    K    P    G    N    R    A0   A1   A2
-// Value of a piece.
-#[rustfmt::skip]
-const PIECE_VALUES: [Value; PIECE_TYPE_NB]      = [0,    100, 200, 800, 600, 400, 400, 400, 400, 800, 1200];
+/// Piece values (L H K P G N R A B C), own/enemy crown influence,
+/// double influence, defended and attacked pieces (one/two effects),
+/// board discount and crown transfer penalty. Multipliers use units of 1/1024.
+pub type Weights = [i16; 19];
+pub const DEFAULT_WEIGHTS: Weights = [
+    100, 200, 800, 600, 400, 400, 400, 400, 800, 1200, 70, 100, 1800, 30, 30, 30, 30, 200, 200,
+];
 
-const PARAM_OUR_EFFECT_VALUE: i32 = 70;
-const PARAM_OPP_EFFECT_VALUE: i32 = 100;
-const PARAM_MULTI_EFFECT_VALUE: i32 = 1800;
-const PARAM_OUR_EFFECT_PIECE_VALUE_1: i32 = 30;
-const PARAM_OUR_EFFECT_PIECE_VALUE_2: i32 = 30;
-const PARAM_OPP_EFFECT_PIECE_VALUE_1: i32 = 30;
-const PARAM_OPP_EFFECT_PIECE_VALUE_2: i32 = 30;
-const PARAM_HAND_PIECE_VALUE: i32 = 200;
-const PARAM_DEMISE_VALUE: i16 = 200;
+pub struct Evaluator {
+    weights: Weights,
+    table: Vec<Value>,
+}
 
-static KKPEE: LazyLock<Vec<Value>> = LazyLock::new(|| init_kkpee());
+pub static DEFAULT: LazyLock<Evaluator> = LazyLock::new(|| Evaluator::new(DEFAULT_WEIGHTS));
 
-pub(crate) fn initialize() {
-    LazyLock::force(&KKPEE);
+impl Evaluator {
+    pub fn new(weights: Weights) -> Self {
+        Self {
+            table: init_kkpee(&weights),
+            weights,
+        }
+    }
 }
 
 fn index_kkpee(bking: usize, wking: usize, sq: usize, pc: Piece, m1: usize, m2: usize) -> usize {
@@ -46,14 +49,14 @@ fn dist(sq1: usize, sq2: usize) -> usize {
     (sq1 / 8).abs_diff(sq2 / 8).max((sq1 % 8).abs_diff(sq2 % 8))
 }
 
-fn init_kkpee() -> Vec<Value> {
+fn init_kkpee(w: &Weights) -> Vec<Value> {
     let mut our_eff = [0; 9];
     let mut opp_eff = [0; 9];
     for d in 0..9 {
-        our_eff[d] = PARAM_OUR_EFFECT_VALUE * 1024 / (d as i32 + 1);
-        opp_eff[d] = PARAM_OPP_EFFECT_VALUE * 1024 / (d as i32 + 1);
+        our_eff[d] = i32::from(w[10]) * 1024 / (d as i32 + 1);
+        opp_eff[d] = i32::from(w[11]) * 1024 / (d as i32 + 1);
     }
-    let multi_eff = [0, 1024, PARAM_MULTI_EFFECT_VALUE];
+    let multi_eff = [0, 1024, i32::from(w[12])];
     let mut our_eff_table = [[[0.0; 3]; SQUARE_NB]; SQUARE_NB];
     let mut opp_eff_table = [[[0.0; 3]; SQUARE_NB]; SQUARE_NB];
     for king in 0..SQUARE_NB {
@@ -61,22 +64,14 @@ fn init_kkpee() -> Vec<Value> {
             for m in 0..3 {
                 let d = dist(king, sq);
                 our_eff_table[king][sq][m] =
-                    f64::from(our_eff[d] * multi_eff[m]) / (1024.0 * 1024.0);
+                    f64::from(our_eff[d]) * f64::from(multi_eff[m]) / (1024.0 * 1024.0);
                 opp_eff_table[king][sq][m] =
-                    f64::from(opp_eff[d] * multi_eff[m]) / (1024.0 * 1024.0);
+                    f64::from(opp_eff[d]) * f64::from(multi_eff[m]) / (1024.0 * 1024.0);
             }
         }
     }
-    let our_eff_to_piece = [
-        0,
-        PARAM_OUR_EFFECT_PIECE_VALUE_1,
-        PARAM_OUR_EFFECT_PIECE_VALUE_2,
-    ];
-    let opp_eff_to_piece = [
-        0,
-        PARAM_OPP_EFFECT_PIECE_VALUE_1,
-        PARAM_OPP_EFFECT_PIECE_VALUE_2,
-    ];
+    let our_eff_to_piece = [0, i32::from(w[13]), i32::from(w[14])];
+    let opp_eff_to_piece = [0, i32::from(w[15]), i32::from(w[16])];
 
     let mut kkpee = vec![0; SQUARE_NB * SQUARE_NB * SQUARE_NB * PIECE_NB * 3 * 3];
 
@@ -96,9 +91,7 @@ fn init_kkpee() -> Vec<Value> {
                             score -= our_eff_table[wking][sq][m2];
                             score -= opp_eff_table[bking][sq][m2];
                             if pc != Piece::None {
-                                let s = PIECE_VALUES[pc.pt() as usize] as i32
-                                    * PARAM_HAND_PIECE_VALUE
-                                    / 1024;
+                                let s = w[pc.pt() as usize - 1] as i32 * i32::from(w[17]) / 1024;
                                 if pc.side() == Side::Black {
                                     score += our_eff_to_piece[m1] as f64;
                                     score -= opp_eff_to_piece[m2] as f64;
@@ -122,22 +115,58 @@ fn init_kkpee() -> Vec<Value> {
 
 /// Returns a static evaluation of the position from the point of view of the side to move.
 pub fn eval(position: &Position) -> Value {
-    let mut value = 0;
-    let black_pieces = position.piece_count[Side::Black as usize];
-    let white_pieces = position.piece_count[Side::White as usize];
-    for i in 1..PIECE_TYPE_NB {
-        let pt = PieceType::from_usize(i).unwrap();
-        value += PIECE_VALUES[i] * (black_pieces[i] as Value - white_pieces[i] as Value);
-        if pt != PieceType::King
-            && pt != PieceType::Prince
-            && pt != PieceType::Archer1
-            && pt != PieceType::Archer2
-        {
-            value += PIECE_VALUES[i] * position.count_hand(Side::Black, pt) as Value;
-            value -= PIECE_VALUES[i] * position.count_hand(Side::White, pt) as Value;
+    DEFAULT.evaluate(position)
+}
+
+impl Evaluator {
+    pub fn evaluate(&self, position: &Position) -> Value {
+        let w = &self.weights;
+        let mut value: i32 = 0;
+        let black_pieces = position.piece_count[Side::Black as usize];
+        let white_pieces = position.piece_count[Side::White as usize];
+        for i in 1..PIECE_TYPE_NB {
+            let pt = PieceType::from_usize(i).unwrap();
+            value += i32::from(w[i - 1]) * (black_pieces[i] as i32 - white_pieces[i] as i32);
+            if pt != PieceType::King
+                && pt != PieceType::Prince
+                && pt != PieceType::Archer1
+                && pt != PieceType::Archer2
+            {
+                value += i32::from(w[i - 1]) * position.count_hand(Side::Black, pt) as i32;
+                value -= i32::from(w[i - 1]) * position.count_hand(Side::White, pt) as i32;
+            }
+        }
+
+        let [black_effects, white_effects] = effects(position);
+        let bking = position.crown_sq(Side::Black) as usize;
+        let wking = position.crown_sq(Side::White) as usize;
+        for sq in 0..SQUARE_NB {
+            value += self.table[index_kkpee(
+                bking,
+                wking,
+                sq,
+                position.grid[sq],
+                black_effects[sq].min(2),
+                white_effects[sq].min(2),
+            )] as i32;
+        }
+
+        value -= i32::from(w[18]) * position.demise[Side::Black as usize] as i32;
+        value += i32::from(w[18]) * position.demise[Side::White as usize] as i32;
+
+        let value = value.clamp(
+            1 - i32::from(crate::types::VALUE_WIN),
+            i32::from(crate::types::VALUE_WIN) - 1,
+        ) as Value;
+        if position.side == Side::Black {
+            value
+        } else {
+            -value
         }
     }
+}
 
+fn effects(position: &Position) -> [[usize; SQUARE_NB]; 2] {
     let mut black_effects = position.effects[Side::Black as usize];
     let mut white_effects = position.effects[Side::White as usize];
     let black_archer: u64 = position.pieces_pt_side(PieceType::Archer1, Side::Black)
@@ -161,25 +190,71 @@ pub fn eval(position: &Position) -> Value {
         white_effects[sq as usize] += 1;
     });
 
-    let bking = position.crown_sq(Side::Black) as usize;
-    let wking = position.crown_sq(Side::White) as usize;
-    for sq in 0..SQUARE_NB {
-        value += KKPEE[index_kkpee(
-            bking,
-            wking,
-            sq,
-            position.grid[sq],
-            black_effects[sq].min(2),
-            white_effects[sq].min(2),
-        )];
+    [black_effects, white_effects]
+}
+
+/// Black-relative sufficient statistics for fitting the smooth (unrounded)
+/// version of KKPEE. The board discount and double influence are multiplicative.
+pub fn training_features(p: &Position) -> [f64; 29] {
+    let mut x = [0.; 29];
+    let effects = effects(p);
+    for (side, sign) in [(Side::Black, 1.), (Side::White, -1.)] {
+        let i = side as usize;
+        for pt in 1..PIECE_TYPE_NB {
+            x[pt - 1] += sign * p.piece_count[i][pt] as f64;
+            let kind = PieceType::from_usize(pt).unwrap();
+            if !matches!(
+                kind,
+                PieceType::King | PieceType::Prince | PieceType::Archer1 | PieceType::Archer2
+            ) {
+                x[10 + pt - 1] += sign * p.count_hand(side, kind) as f64;
+            }
+        }
+        for (sq, &count) in effects[i].iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let offset = count.min(2) - 1;
+            x[20 + offset] += sign / (1 + dist(sq, p.crown_sq(side) as usize)) as f64;
+            x[22 + offset] += sign / (1 + dist(sq, p.crown_sq(!side) as usize)) as f64;
+            let piece = p.grid[sq];
+            if piece != Piece::None {
+                let base = if piece.side() == side { 24 } else { 26 };
+                x[base + offset] += sign;
+            }
+        }
+        x[28] -= sign * p.demise[i] as f64;
     }
+    x
+}
 
-    value -= PARAM_DEMISE_VALUE * position.demise[Side::Black as usize] as Value;
-    value += PARAM_DEMISE_VALUE * position.demise[Side::White as usize] as Value;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    if position.side == Side::Black {
-        value
-    } else {
-        -value
+    #[test]
+    fn smooth_features_track_integer_evaluation_for_both_turns() {
+        let w = DEFAULT_WEIGHTS.map(f64::from);
+        for turn in ["b", "w"] {
+            let p: Position = format!("3kp3/2h5/6l1/3N4/3H4/1B6/3P4/4K3 {turn} Lr 1 0")
+                .parse()
+                .unwrap();
+            let x = training_features(&p);
+            assert_eq!(x[10], 1.);
+            assert_eq!(x[16], -1.);
+            assert_eq!(x[28], -1.);
+            let mut value = 0.;
+            for i in 0..10 {
+                value += w[i] * (x[i] * (1. - w[17] / 1024.) + x[10 + i]);
+            }
+            value +=
+                w[10] * (x[20] + x[21] * w[12] / 1024.) + w[11] * (x[22] + x[23] * w[12] / 1024.);
+            for i in 0..4 {
+                value += w[13 + i] * x[24 + i];
+            }
+            value += w[18] * x[28];
+            let sign = if p.side == Side::Black { 1. } else { -1. };
+            assert!((value - sign * f64::from(eval(&p))).abs() < 15.);
+        }
     }
 }

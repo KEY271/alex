@@ -1,0 +1,10 @@
+[package]
+name = "alex-trainer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+alex.workspace = true
+rand = "0.8.5"
+rand_xoshiro = "0.6.0"
+serde_json = "1"

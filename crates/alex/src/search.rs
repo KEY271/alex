@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use super::{
-    eval::{eval, initialize},
+    eval::{Evaluator, DEFAULT},
     movegen::{GenType, MoveList},
     movepick::{MoveOrdering, MovePicker},
     position::Position,
@@ -12,16 +12,20 @@ use super::{
     },
 };
 
-struct TimeKeeper {
+struct TimeKeeper<'a> {
+    evaluator: &'a Evaluator,
+    limit: u64,
     start: Instant,
     duration: Duration,
     nodes: u64,
     seldepth: usize,
 }
 
-impl TimeKeeper {
+impl TimeKeeper<'_> {
     fn new(duration: Duration) -> Self {
         Self {
+            evaluator: &DEFAULT,
+            limit: u64::MAX,
             start: Instant::now(),
             duration,
             nodes: 0,
@@ -34,6 +38,9 @@ impl TimeKeeper {
     }
 
     fn visit_node(&mut self, ply: usize) -> Option<()> {
+        if self.nodes >= self.limit {
+            return None;
+        }
         self.nodes += 1;
         self.seldepth = self.seldepth.max(ply);
         if self.nodes.is_multiple_of(256) && self.expired() {
@@ -43,13 +50,13 @@ impl TimeKeeper {
     }
 }
 
-struct SearchContext {
-    timer: TimeKeeper,
+struct SearchContext<'a> {
+    timer: TimeKeeper<'a>,
     ordering: MoveOrdering,
     table: Table,
 }
 
-impl SearchContext {
+impl SearchContext<'_> {
     fn new(duration: Duration) -> Self {
         Self {
             ordering: MoveOrdering::new(),
@@ -77,14 +84,42 @@ pub struct SearchInfo {
 }
 
 pub fn search(position: &mut Position, time: f64) -> Option<SearchInfo> {
+    run(position, || {
+        std::sync::LazyLock::force(&DEFAULT);
+        Some(SearchContext::new(Duration::try_from_secs_f64(time).ok()?))
+    })
+}
+
+/// Deterministic search for training. Returns None if no iteration completed.
+pub fn search_nodes(
+    position: &mut Position,
+    nodes: u64,
+    evaluator: &Evaluator,
+) -> Option<SearchInfo> {
+    run(position, || {
+        Some(SearchContext {
+            timer: TimeKeeper {
+                evaluator,
+                limit: nodes,
+                ..TimeKeeper::new(Duration::MAX)
+            },
+            ordering: MoveOrdering::new(),
+            table: Table::with_slots(1 << 13),
+        })
+    })
+}
+
+fn run<'a>(
+    position: &mut Position,
+    start: impl FnOnce() -> Option<SearchContext<'a>>,
+) -> Option<SearchInfo> {
     let mut moves = MoveList::new();
     moves.generate(position, GenType::Legal);
     if moves.size == 0 {
         return None;
     }
-    // One-time evaluation table construction is not part of the thinking time.
-    initialize();
-    let mut context = SearchContext::new(Duration::try_from_secs_f64(time).ok()?);
+    // Keep move generation and table construction outside the thinking time.
+    let mut context = start()?;
     let mut pv = Vec::new();
     let mut result = None;
     let mut previous = 0;
@@ -131,6 +166,17 @@ pub fn search(position: &mut Position, time: f64) -> Option<SearchInfo> {
 }
 
 const MAX_MOVE: usize = 64;
+
+/// Exclude checks, unresolved tactics and positions with expensive capture trees.
+pub fn quiet_for_training(position: &mut Position) -> bool {
+    if position.checkers() != 0 {
+        return false;
+    }
+    let alpha = DEFAULT.evaluate(position) + 30;
+    let mut timer = TimeKeeper::new(Duration::MAX);
+    timer.limit = 5000;
+    qsearch(position, alpha, alpha + 1, 0, 0, &mut timer).is_some_and(|v| v <= alpha)
+}
 
 struct Line {
     moves: [Move; MAX_MOVE],
@@ -388,7 +434,7 @@ fn qsearch(
     let mut best = if position.checkers() != 0 {
         -VALUE_INF
     } else {
-        eval(position)
+        keeper.evaluator.evaluate(position)
     };
     if best >= beta {
         return Some(best);
@@ -416,8 +462,26 @@ fn qsearch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eval::eval;
 
     const START: &str = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0";
+
+    #[test]
+    fn node_budget_restores_position_and_uses_selected_evaluator() {
+        let mut position: Position = START.parse().unwrap();
+        assert!(search_nodes(&mut position, 1, &DEFAULT).is_none());
+        assert_eq!(position.to_string(), START);
+        let zero = Evaluator::new([0; 19]);
+        let run = || {
+            let mut p = START.parse().unwrap();
+            let info = search_nodes(&mut p, 1234, &zero).unwrap();
+            assert_eq!(p.to_string(), START);
+            assert_eq!(info.nodes, 1234);
+            assert_eq!(info.value, 0);
+            (info.mv, info.depth)
+        };
+        assert_eq!(run(), run());
+    }
 
     #[test]
     fn pvs_matches_exhaustive_two_ply_search() {
