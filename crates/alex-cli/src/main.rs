@@ -1,17 +1,16 @@
-use std::str::FromStr;
-
 use alex::{
+    movegen::{GenType, MoveList},
     position::{Position, Repetition},
     search::search,
-    types::move_to_mfen,
+    types::{move_to_mfen, MOVE_DEMISE},
 };
 use nom::{
     branch::alt,
     bytes::complete::{is_a, tag},
     character::complete::{space0, space1, u32},
-    combinator::{opt, value},
-    multi::separated_list0,
+    combinator::{opt, rest, value},
     number::complete::double,
+    sequence::preceded,
     IResult,
 };
 
@@ -67,12 +66,39 @@ fn position(s: &str) -> IResult<&str, Command> {
     let (s, mfen) = alt((value(startpos, tag("startpos")), mfen))(s)?;
     let (s, _) = space1(s)?;
     let (s, _) = tag("moves")(s)?;
-    let (s, _) = space0(s)?;
-    let (s, moves) = separated_list0(space1, is_a("123456789ABCDEFGHS"))(s)?;
-    Ok((
-        s,
-        Command::Position(mfen, moves.iter().map(|s| s.to_string()).collect()),
-    ))
+    let (s, moves) = opt(preceded(space1, rest))(s)?;
+    let moves = moves
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    Ok((s, Command::Position(mfen, moves)))
+}
+
+fn replay(mfen: &str, moves: &[String]) -> Result<Position, String> {
+    let mut p: Position = mfen.parse()?;
+    if p.is_attacked(p.crown_sq(!p.side), !p.side) {
+        return Err("The previous player left the crown in check.".into());
+    }
+    for name in moves {
+        if p.repetition().is_some() {
+            return Err("info string game ended by repetition".into());
+        }
+        let mv = if name == "D" && p.can_demise() {
+            MOVE_DEMISE
+        } else {
+            let mut legal = MoveList::new();
+            legal.generate(&p, GenType::Legal);
+            legal
+                .slice(0)
+                .iter()
+                .find(|candidate| move_to_mfen(candidate.mv, p.side) == *name)
+                .ok_or_else(|| format!("illegal move: {name}"))?
+                .mv
+        };
+        p.do_move(mv, None);
+    }
+    Ok(p)
 }
 
 fn go(s: &str) -> IResult<&str, Command> {
@@ -92,37 +118,26 @@ fn perft(s: &str) -> IResult<&str, Command> {
 }
 
 fn command(s: &str) -> IResult<&str, Command> {
-    alt((umi, isready, new_game, position, go, perft))(s)
+    alt((new_game, umi, isready, position, go, perft))(s)
 }
 
 fn main() {
     let mut position = None;
     loop {
         let mut input = String::new();
-        std::io::stdin().read_line(&mut input).unwrap();
+        if std::io::stdin().read_line(&mut input).unwrap() == 0 {
+            break;
+        }
         let input = input.trim();
-        if let Ok((_, cmd)) = command(input) {
+        if let Ok(("", cmd)) = command(input) {
             match cmd {
                 Command::UMI => println!("umiok"),
                 Command::IsReady => println!("readyok"),
                 Command::NewGame => {}
-                Command::Position(mfen, moves) => {
-                    let mut temp = Position::from_str(&mfen).unwrap();
-                    for m in moves {
-                        if temp.repetition().is_some() {
-                            println!("info string game ended by repetition");
-                            break;
-                        }
-                        let mv = temp.read_move(m.clone()).unwrap();
-                        if temp.is_pseudo_legal(mv) {
-                            temp.do_move(mv, None);
-                        } else {
-                            println!("illegal move: {}", m);
-                            break;
-                        }
-                    }
-                    position = Some(temp);
-                }
+                Command::Position(mfen, moves) => match replay(&mfen, &moves) {
+                    Ok(p) => position = Some(p),
+                    Err(error) => println!("{error}"),
+                },
                 Command::Go(time) => {
                     if let Some(position) = &mut position {
                         if let Some(result) = position.repetition() {
@@ -164,5 +179,52 @@ fn main() {
         } else {
             println!("unknown command: {}", input);
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup(input: &str) -> Result<Position, String> {
+        let ("", Command::Position(mfen, moves)) = command(input).unwrap() else {
+            panic!("Incomplete position command: {input}");
+        };
+        replay(&mfen, &moves)
+    }
+
+    #[test]
+    fn rejects_illegal_moves_and_invalid_tokens() {
+        for (mfen, name) in [
+            ("k7/8/8/8/4H3/8/8/4K3 b - 0 0", "E4E2"),
+            ("k7/8/8/8/8/8/8/4K3 b H 0 0", "E6H"),
+            ("k7/8/8/8/8/8/8/4K3 w h 0 0", "E3h"),
+            ("k7/8/8/8/8/8/8/4K3 b - 0 0", "D"),
+            ("k2b4/8/8/8/8/8/8/3PK3 b - 0 0", "D"),
+            ("k7/8/8/8/8/8/8/3PK3 b - 2 0", "D"),
+            ("k3b3/8/8/8/8/8/8/L3K3 b - 0 0", "A1A2"),
+            ("3k4/8/8/8/8/8/8/B3K3 b R 0 0", "A1H"),
+            ("3k4/8/8/8/8/8/8/B3K3 b R 0 0", "A1A2S!"),
+        ] {
+            assert_eq!(
+                setup(&format!("position mfen {mfen} moves {name}")).err(),
+                Some(format!("illegal move: {name}"))
+            );
+        }
+        assert!(setup("position startpos moves B1A3 bad").is_err());
+        assert!(setup("position mfen 8/8/8/8/8/8/8/8 b - 0 0 moves").is_err());
+        assert!(setup("position mfen k7/8/8/8/8/8/8/B3K3 b - 0 0 moves").is_err());
+    }
+
+    #[test]
+    fn full_move_notation_and_crown_transfers() {
+        let p = setup("position mfen 3k4/8/8/8/8/8/8/B3K3 b Rl 0 0 moves A1R F6l").unwrap();
+        assert_eq!(p.to_string(), "3k4/8/5l2/8/8/8/8/C3K3 b - 0 0");
+        let base = "position mfen 3kb3/8/8/8/8/8/8/B2PK3 b - 0 0 moves";
+        let combined = setup(&format!("{base} A1A2SD")).unwrap();
+        let separate = setup(&format!("{base} D A1A2S")).unwrap();
+        assert_eq!(combined.to_string(), "3kb3/8/8/8/8/8/R7/A2PK3 w - 1 0");
+        assert_eq!(combined.to_string(), separate.to_string());
+        assert!(setup("position startpos moves D A2A3").is_ok());
     }
 }

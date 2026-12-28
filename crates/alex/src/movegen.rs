@@ -203,14 +203,7 @@ impl MoveList {
 
     /// Generates moves to evade.
     fn generate_evasion(&mut self, position: &Position) {
-        // Demise.
-        let mut demise_sq = Square::NONE;
-        if position.demise[position.side as usize] == 0 {
-            demise_sq = position.piece_list[position.side as usize][PieceType::Prince as usize][0];
-        } else if position.demise[position.side as usize] == 1 {
-            demise_sq = position.piece_list[position.side as usize][PieceType::King as usize][0];
-        }
-        if demise_sq != Square::NONE && !position.is_attacked(demise_sq, position.side) {
+        if position.can_demise() {
             let start = self.size;
             self.generate(position, GenType::All);
             for s in self.slice_mut(start) {
@@ -248,14 +241,24 @@ impl MoveList {
             }
             if pt == PieceType::Archer1 || pt == PieceType::Archer2 {
                 slide_check = true;
-                attacks |= KG_BITBOARD.line_bb[c as usize][crown_sq as usize];
+                // The crown can capture this archer even during double check.
+                attacks |= KG_BITBOARD.line_bb[c as usize][crown_sq as usize] & !(1 << c as usize);
                 attacks |= KG_BITBOARD.movable_sq[position.grid[c as usize] as usize][c as usize];
             }
         });
+        // Generate captures of a lone checker and interpositions only once,
+        // in the general move generators below (which include the crown).
+        let mut target = 0;
+        if checkers_count == 1 {
+            target = 1 << checker as usize;
+            if slide_check {
+                target |= KG_BITBOARD.between_bb[checker as usize][crown_sq as usize];
+            }
+        }
         let crown_evasion =
             KG_BITBOARD.movable_sq[position.grid[crown_sq as usize] as usize][crown_sq as usize];
         foreach_bb!(
-            crown_evasion & !attacks & !position.pieces_side(position.side),
+            crown_evasion & !target & !attacks & !position.pieces_side(position.side),
             sq,
             {
                 let cap = position.grid[sq as usize].pt();
@@ -263,13 +266,7 @@ impl MoveList {
             }
         );
 
-        if checkers_count == 1 {
-            let target = if slide_check {
-                (1 << checker as usize)
-                    | KG_BITBOARD.between_bb[checker as usize][crown_sq as usize]
-            } else {
-                1 << checker as usize
-            };
+        if target != 0 {
             self.generate_move_normal(position, target);
             self.generate_move_shoot(position, target);
             self.generate_move_drop(position, target);
@@ -314,11 +311,23 @@ impl MoveList {
 }
 
 impl Position {
+    /// Whether the current player can transfer the crown before moving.
+    pub fn can_demise(&self) -> bool {
+        let side = self.side as usize;
+        let recipient = match self.demise[side] {
+            0 => PieceType::Prince,
+            1 => PieceType::King,
+            _ => return false,
+        };
+        let sq = self.piece_list[side][recipient as usize][0];
+        sq != Square::NONE && !self.is_attacked(sq, self.side)
+    }
+
     pub fn is_pseudo_legal(&self, mv: Move) -> bool {
         let typ = get_move_type(mv);
         let to = get_to(mv);
         if is_demise(mv) {
-            if self.demise[self.side as usize] >= 2 {
+            if !self.can_demise() {
                 return false;
             }
             if mv == MOVE_DEMISE {
@@ -340,10 +349,8 @@ impl Position {
                 if p.pt() == PieceType::Heavy
                     && (from as usize).abs_diff(to as usize) == RANK_NB * 2
                 {
-                    let mid = (from as usize + to as usize) / 2;
-                    if self.grid[mid] != Piece::None {
-                        return false;
-                    }
+                    return (to > from) == (self.side == Side::Black)
+                        && self.grid[(from as usize + to as usize) / 2] == Piece::None;
                 } else if bit(
                     KG_BITBOARD.movable_sq[p as usize][from as usize],
                     to as usize,
@@ -416,6 +423,12 @@ impl Position {
             }
             MoveType::Drop => {
                 let pt = get_pt(mv);
+                if (self.side == Side::Black && to >= Square::A6)
+                    || (self.side == Side::White && to < Square::A4)
+                    || matches!(pt, PieceType::None | PieceType::King | PieceType::Prince)
+                {
+                    return false;
+                }
                 if pt == PieceType::Archer1 {
                     if self.count_hand(self.side, PieceType::Archer0) == 0
                         || self.count_hand(self.side, PieceType::Arrow) == 0

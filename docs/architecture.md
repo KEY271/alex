@@ -112,11 +112,12 @@ Each search shares a table of 2²⁰ slots across iterative deepening passes. A 
 
 ### Checking legality
 
-To validate arbitrary move input against the engine, match it against the moves produced by `MoveList::generate(..., GenType::Legal)` for the position. The `is_legal` method performs additional checks on generated candidates. For example, the generator itself excludes drops in enemy territory. The CLI's `position ... moves` path only calls `read_move` and `is_pseudo_legal`, so its checks are less strict than the server's.
+The CLI and server match each input move against the exact MFEN notation of the moves produced by `MoveList::generate(..., GenType::Legal)`. Both check standalone transfers with `Position::can_demise` and reject moves after repetition. The engine uses `is_legal` to filter generated candidates. Neither `is_legal` nor `is_pseudo_legal` alone validates arbitrary input.
 
 ## Checking changes
 
 - **Movement and special moves.** Check attacks, candidate generation, and making and unmaking moves. The [engine test](../crates/alex/src/test.rs) plays random legal moves, checks board and attack data, and verifies that undo restores the previous position.
+- **Legal move comparison.** Run `cargo test --release -p alex --test legal_moves` to compare the engine with a [coordinate-based reference generator](../crates/alex/tests/legal_moves.rs). It checks fixed positions and seeded random games for missing, extra and duplicate moves without external game files.
 - **Notation.** Check Rust parsing and formatting, the CLI's accepted characters, GUI position decoding and move selection, and the server's `notation` function.
 - **History and analysis.** The [server tests](../crates/alex-server/src/api.rs) cover replacing a continuation, standalone transfers, conflicts, preservation of the record during analysis, and special moves. The [README](../README.md#checks) lists the test and GUI check commands.
 

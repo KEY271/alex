@@ -4,7 +4,7 @@ use alex::{
     movegen::{GenType, MoveList},
     position::{Position, Repetition},
     search::search,
-    types::{move_to_mfen, Move, PieceType, Side, Square, Value, MOVE_DEMISE},
+    types::{move_to_mfen, Move, Side, Value, MOVE_DEMISE},
 };
 use axum::{extract::State, http::StatusCode, Json};
 use serde::{Deserialize, Serialize};
@@ -78,14 +78,7 @@ impl Game {
             moves.push((notation(mv, p.side), mv));
         }
         // The GUI also allows transferring the crown before choosing a move.
-        let side = p.side as usize;
-        let next = if p.demise[side] == 0 {
-            PieceType::Prince
-        } else {
-            PieceType::King
-        };
-        let sq = p.piece_list[side][next as usize][0];
-        if p.demise[side] < 2 && sq != Square::NONE && !p.is_attacked(sq, p.side) {
+        if p.can_demise() {
             moves.push(("D".into(), MOVE_DEMISE));
         }
         moves
