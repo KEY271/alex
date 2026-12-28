@@ -30,6 +30,14 @@ pub enum Evaluator {
     Neural(Box<crate::nnue::Network>),
 }
 
+/// Embedded model for timed searches in the GUI and CLI.
+pub static STAGE3: LazyLock<Evaluator> = LazyLock::new(|| {
+    let network = crate::nnue::Network::load(include_bytes!("../../../training/nnue/stage3.nnue"))
+        .expect("Invalid embedded Stage 3 NNUE");
+    Evaluator::Neural(Box::new(network))
+});
+
+/// Classical baseline for training and paired comparisons.
 pub static DEFAULT: LazyLock<Evaluator> = LazyLock::new(|| Evaluator::new(DEFAULT_WEIGHTS));
 
 impl Evaluator {

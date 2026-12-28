@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use super::{
-    eval::{Evaluator, DEFAULT},
+    eval::{Evaluator, DEFAULT, STAGE3},
     movegen::{GenType, MoveList},
     movepick::{MoveOrdering, MovePicker},
     position::{Position, Repetition},
@@ -22,10 +22,10 @@ struct TimeKeeper<'a> {
     seldepth: usize,
 }
 
-impl TimeKeeper<'_> {
-    fn new(duration: Duration) -> Self {
+impl<'a> TimeKeeper<'a> {
+    fn new(duration: Duration, evaluator: &'a Evaluator) -> Self {
         Self {
-            evaluator: &DEFAULT,
+            evaluator,
             accumulator: None,
             limit: u64::MAX,
             start: Instant::now(),
@@ -73,7 +73,7 @@ impl SearchContext<'_> {
         Self {
             ordering: MoveOrdering::new(),
             table: Table::new(),
-            timer: TimeKeeper::new(duration),
+            timer: TimeKeeper::new(duration, &STAGE3),
         }
     }
 }
@@ -107,7 +107,6 @@ impl Repetition {
 
 pub fn search(position: &mut Position, time: f64) -> Option<SearchInfo> {
     run(position, || {
-        std::sync::LazyLock::force(&DEFAULT);
         Some(SearchContext::new(Duration::try_from_secs_f64(time).ok()?))
     })
 }
@@ -124,9 +123,8 @@ pub fn search_nodes(
 fn training_context(nodes: u64, evaluator: &Evaluator) -> SearchContext<'_> {
     SearchContext {
         timer: TimeKeeper {
-            evaluator,
             limit: nodes,
-            ..TimeKeeper::new(Duration::MAX)
+            ..TimeKeeper::new(Duration::MAX, evaluator)
         },
         ordering: MoveOrdering::new(),
         table: Table::with_slots(1 << 13),
@@ -248,7 +246,7 @@ pub fn quiet_for_training(position: &mut Position) -> bool {
         return false;
     }
     let alpha = DEFAULT.evaluate(position) + 30;
-    let mut timer = TimeKeeper::new(Duration::MAX);
+    let mut timer = TimeKeeper::new(Duration::MAX, &DEFAULT);
     timer.limit = 5000;
     qsearch(position, alpha, alpha + 1, 0, 0, &mut timer).is_some_and(|v| v <= alpha)
 }
@@ -639,12 +637,25 @@ mod tests {
     }
 
     #[test]
+    fn timed_search_uses_stage3_and_training_keeps_the_classical_baseline() {
+        let position: Position = START.parse().unwrap();
+        let mut context = SearchContext::new(Duration::MAX);
+        assert!(std::ptr::eq(context.timer.evaluator, &*STAGE3));
+        assert_eq!(
+            context.timer.evaluate(&position),
+            STAGE3.evaluate(&position)
+        );
+        assert!(context.timer.accumulator.is_some());
+        assert!(matches!(*DEFAULT, Evaluator::Classical(_)));
+    }
+
+    #[test]
     fn candidates_match_the_top_four_full_window_scores() {
         let mut p: Position = START.parse().unwrap();
         let mut moves = MoveList::new();
         moves.generate(&p, GenType::Legal);
         let mut expected = Vec::new();
-        let mut timer = TimeKeeper::new(Duration::MAX);
+        let mut timer = TimeKeeper::new(Duration::MAX, &DEFAULT);
         for m in moves.slice(0) {
             p.do_move(m.mv, None);
             let value = -qsearch(&mut p, -VALUE_INF, VALUE_INF, 0, 1, &mut timer).unwrap();
@@ -680,7 +691,7 @@ mod tests {
         let mut position: Position = START.parse().unwrap();
         let mut moves = MoveList::new();
         moves.generate(&position, GenType::Legal);
-        let mut timer = TimeKeeper::new(Duration::MAX);
+        let mut timer = TimeKeeper::new(Duration::MAX, &STAGE3);
         let mut expected = None;
         let mut best = -VALUE_INF;
         for candidate in moves.slice(0) {
@@ -830,7 +841,7 @@ mod tests {
     fn quiescence_can_decline_a_losing_capture() {
         let mut position: Position = "8/8/8/8/3k4/2l5/8/1N5K b - 0 0".parse().unwrap();
         let expected = eval(&position);
-        let mut keeper = TimeKeeper::new(Duration::MAX);
+        let mut keeper = TimeKeeper::new(Duration::MAX, &DEFAULT);
         assert_eq!(
             qsearch(&mut position, -VALUE_INF, VALUE_INF, 0, 0, &mut keeper),
             Some(expected)
@@ -843,14 +854,14 @@ mod tests {
         let mut position: Position = "3kb3/8/8/8/8/8/8/B2PK3 b - 0 0".parse().unwrap();
         assert_ne!(position.checkers(), 0);
         let beta = eval(&position);
-        let mut keeper = TimeKeeper::new(Duration::MAX);
+        let mut keeper = TimeKeeper::new(Duration::MAX, &DEFAULT);
         qsearch(&mut position, -VALUE_INF, beta, 0, 0, &mut keeper).unwrap();
         assert!(keeper.nodes > 1);
     }
 
     #[test]
     fn checks_time_every_256_nodes() {
-        let mut keeper = TimeKeeper::new(Duration::ZERO);
+        let mut keeper = TimeKeeper::new(Duration::ZERO, &DEFAULT);
         for _ in 0..2 {
             for _ in 1..256 {
                 assert_eq!(keeper.visit_node(1), Some(()));

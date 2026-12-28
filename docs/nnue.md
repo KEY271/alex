@@ -1,6 +1,6 @@
 # NNUE experiments
 
-The trainer supports three experimental networks, [stage 1](../training/nnue/stage1.nnue), [stage 2](../training/nnue/stage2.nnue) and [stage 3](../training/nnue/stage3.nnue). The regular CLI and GUI continue to use the original evaluation. Loading a network in Rust only requires the engine crate.
+The trainer supports three experimental networks, [stage 1](../training/nnue/stage1.nnue), [stage 2](../training/nnue/stage2.nnue) and [stage 3](../training/nnue/stage3.nnue). The CLI and GUI use the embedded Stage 3 network for timed search. Self-play generation, teacher labeling and the default arena opponent retain the classical evaluation. Loading a network in Rust only requires the engine crate.
 
 ## Stage 3 with threefold repetition
 
