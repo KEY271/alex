@@ -22,6 +22,7 @@ pub struct SearchStats {
     pub q_see_prunes: u64,
     pub see_prunes: u64,
     pub correction_updates: u64,
+    pub iir_reductions: u64,
     pub beta_cutoffs: u64,
     pub first_move_cutoffs: u64,
     pub lmr_probes: u64,
@@ -742,6 +743,26 @@ fn normal_search(
         context.timer.stats.tt_cutoffs += 1;
         return Some(value);
     }
+    // A deep scout with no ordering hint gets a smaller budget. Propagate
+    // the effective depth to every pruning rule and the stored bound.
+    let node = if depth >= 5
+        && ply >= 2
+        && beta == alpha + 1
+        && alpha > -VALUE_WIN
+        && beta < VALUE_WIN
+        && hit.is_none()
+        && pv.is_empty()
+        && position.checkers() == 0
+    {
+        context.timer.stats.iir_reductions += 1;
+        Node {
+            depth: depth - 1,
+            ..node
+        }
+    } else {
+        node
+    };
+    let depth = node.depth;
     let original_alpha = alpha;
 
     let mut line = Line::new();
@@ -1250,6 +1271,23 @@ mod tests {
             assert_eq!(lines[index].2.size, node.depth - 1);
             assert!(context.timer.seldepth >= node.depth);
         }
+    }
+
+    #[test]
+    fn internal_reduction_stores_only_the_searched_depth() {
+        let mut p: Position = START.parse().unwrap();
+        let mut context = training_context(50000, &HYBRID);
+        let node = Node {
+            depth: 5,
+            ply: 2,
+            pv: &[],
+            cut_node: true,
+        };
+        search_node(&mut p, 2000, 2001, node, &mut context, &mut Line::new()).unwrap();
+        assert_eq!(context.timer.stats.iir_reductions, 1);
+        let entry = context.table.probe(p.table_keys().0).unwrap();
+        assert!(entry.cutoff(0, 4, 2000, 2001).is_some());
+        assert!(entry.cutoff(0, 5, 2000, 2001).is_none());
     }
 
     #[test]
