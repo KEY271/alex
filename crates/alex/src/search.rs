@@ -526,6 +526,9 @@ fn search_node(
             quiet_limit = limit;
         }
 
+        if quiets >= quiet_limit && bestvalue > -VALUE_WIN && position.can_skip_quiet(mv) {
+            continue;
+        }
         position.do_move(mv, None);
         let quiet = !in_check
             && position.checkers() == 0
@@ -942,6 +945,33 @@ mod tests {
             search_node(&mut p, -15001, -15000, node, &mut context, &mut Line::new()),
             Some(-VALUE_WIN)
         );
+    }
+
+    #[test]
+    fn early_skip_preserves_checks_and_repetitions() {
+        for mfen in [
+            START,
+            "1bgkpgb1/llhhhh2/6l1/5la1/2H1h3/1L1N2LL/L7/B2PKG1G b HRhn3 0 0",
+            "3k4/8/8/3N4/8/8/8/3B3K b AR2H 0 0",
+            "7k/8/8/8/8/8/8/4K3 w ar2h 0 0",
+        ] {
+            let mut p: Position = mfen.parse().unwrap();
+            let mut moves = MoveList::new();
+            moves.generate(&p, GenType::Legal);
+            let mut skipped = 0;
+            for candidate in moves.slice(0) {
+                if p.can_skip_quiet(candidate.mv) {
+                    skipped += 1;
+                    p.do_move(candidate.mv, None);
+                    assert!(!p.is_attacked(p.crown_sq(p.side), p.side));
+                    p.undo_move(candidate.mv);
+                }
+            }
+            assert!(skipped > 0);
+        }
+        let mut p: Position = KNIGHT.parse().unwrap();
+        play(&mut p, &QUIET[..3]);
+        assert!(!p.can_skip_quiet(p.read_move(QUIET[3].into()).unwrap()));
     }
 
     #[test]

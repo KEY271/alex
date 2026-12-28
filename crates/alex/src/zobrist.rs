@@ -42,6 +42,26 @@ pub(crate) fn piece(piece: Piece, square: Square) -> u64 {
     KEYS.pieces[piece as usize][square as usize]
 }
 
+pub(crate) fn turn_delta() -> u64 {
+    KEYS.white_to_move
+}
+
+pub(crate) fn drop_delta(position: &Position, pt: PieceType) -> u64 {
+    let side = position.side as usize;
+    let old = position.hands[side];
+    let new = old - crate::types::to_hand(pt);
+    let mut delta = 0;
+    for (i, kind) in HAND_TYPES.into_iter().enumerate() {
+        let keys = &KEYS.hands[side][i];
+        let before = crate::types::count_hand(old, kind);
+        let after = crate::types::count_hand(new, kind);
+        if before != after {
+            delta ^= keys[before as usize] ^ keys[after as usize];
+        }
+    }
+    delta
+}
+
 pub(crate) fn state(position: &Position) -> u64 {
     // A standalone transfer leaves the turn unchanged. Counts 0 and 2 have
     // the same crown but different transfer rights and evaluation.

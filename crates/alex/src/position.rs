@@ -78,8 +78,8 @@ impl StateInfo {
             check_bb[i] = KG_BITBOARD.check_bb[p as usize][opp_crown as usize];
             match pt {
                 PieceType::Heavy => {
-                    let x = i % 8;
-                    let y = i / 8;
+                    let x = opp_crown as usize % 8;
+                    let y = opp_crown as usize / 8;
                     if position.side == Side::Black
                         && y >= 2
                         && position.grid[(y - 2) * RANK_NB + x] == Piece::None
@@ -555,17 +555,73 @@ impl Position {
         KG_BITBOARD.line_bb[sq1 as usize][sq2 as usize] & (1 << sq3 as usize) != 0
     }
 
+    /// A late step or drop can be skipped only if it cannot check or repeat.
+    /// Other actions need the full board update (loads, shots and transfers).
+    pub(crate) fn can_skip_quiet(&self, mv: Move) -> bool {
+        if is_demise(mv) || get_capture(mv) != PieceType::None {
+            return false;
+        }
+        let state = self.states.last().unwrap();
+        let to = get_to(mv);
+        let target = 1u64 << to as usize;
+        let (pt, delta) = match get_move_type(mv) {
+            MoveType::Normal => {
+                let from = get_from(mv);
+                let piece = self.grid[from as usize];
+                // Vacating a line can expose a shot or a two-square advance,
+                // including one by the moving piece itself.
+                let crown = self.crown_sq(!self.side);
+                let source = 1u64 << from as usize;
+                if KG_BITBOARD.arrow_attacks[crown as usize] & source != 0 {
+                    let occupied = (self.pieces() ^ source) | target;
+                    let archers = self.pieces_pt_side(PieceType::Archer1, self.side)
+                        | self.pieces_pt_side(PieceType::Archer2, self.side);
+                    if KG_BITBOARD.arrow_attacks(occupied, crown) & archers & !source != 0
+                        || KG_BITBOARD.heavy_attacks(
+                            self.pieces_pt_side(PieceType::Heavy, self.side) & !source,
+                            occupied,
+                            self.side,
+                        ) & (1 << crown as usize)
+                            != 0
+                    {
+                        return false;
+                    }
+                    if matches!(
+                        piece.pt(),
+                        PieceType::Heavy | PieceType::Archer1 | PieceType::Archer2
+                    ) {
+                        return false;
+                    }
+                }
+                (piece.pt(), zobrist::piece(piece, from))
+            }
+            MoveType::Drop => (get_pt(mv), zobrist::drop_delta(self, get_pt(mv))),
+            _ => return false,
+        };
+        if state.check_bb[pt as usize] & target != 0 {
+            return false;
+        }
+        let key = state.key
+            ^ zobrist::turn_delta()
+            ^ delta
+            ^ zobrist::piece(pt.into_piece(self.side), to);
+        !self
+            .states
+            .iter()
+            .rev()
+            .skip(1)
+            .step_by(2)
+            .any(|s| s.key == key)
+    }
+
     pub fn calculate_checkers(&self) -> Bitboard {
         let crown: Square = self.crown_sq(self.side);
         let mut checkers = 0;
-        for i in 0..SQUARE_NB {
-            let p = self.grid[i];
-            if p == Piece::None || p.side() == self.side {
-                continue;
-            }
-            foreach_bb!(KG_BITBOARD.movable_sq[p as usize][i], sq2, {
-                if sq2 == crown {
-                    checkers |= 1 << i;
+        if self.effects[!self.side as usize][crown as usize] != 0 {
+            foreach_bb!(self.pieces_side(!self.side), sq, {
+                let p = self.grid[sq as usize];
+                if KG_BITBOARD.movable_sq[p as usize][sq as usize] & (1 << crown as usize) != 0 {
+                    checkers |= 1 << sq as usize;
                 }
             });
         }
@@ -579,13 +635,7 @@ impl Position {
         }
         let archer = self.pieces_pt_side(PieceType::Archer1, !self.side)
             | self.pieces_pt_side(PieceType::Archer2, !self.side);
-        foreach_bb!(archer, sq, {
-            let attacks = self.arrow_attacks(sq);
-            if attacks & (1 << crown as usize) != 0 {
-                checkers |= 1 << sq as usize;
-            }
-        });
-        checkers
+        checkers | (archer & self.arrow_attacks(crown))
     }
 
     pub fn is_attacked(&self, sq: Square, side: Side) -> bool {
