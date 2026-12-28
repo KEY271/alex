@@ -25,6 +25,7 @@ dependencies = [
  "num-traits",
  "rand",
  "rand_xoshiro",
+ "serde",
  "strum",
  "strum_macros",
 ]
@@ -35,6 +36,7 @@ version = "0.1.0"
 dependencies = [
  "alex",
  "nom",
+ "serde_json",
 ]
 
 [[package]]

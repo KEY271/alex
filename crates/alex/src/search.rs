@@ -12,7 +12,32 @@ use super::{
     },
 };
 
+/// Cumulative counters including retries and interrupted work.
+#[derive(Default, Clone, Copy, Debug, serde::Serialize)]
+pub struct SearchStats {
+    pub qnodes: u64,
+    pub beta_cutoffs: u64,
+    pub first_move_cutoffs: u64,
+    pub lmr_probes: u64,
+    pub lmr_researches: u64,
+    pub tt_probes: u64,
+    pub tt_hits: u64,
+    pub tt_cutoffs: u64,
+    pub aspiration_attempts: u64,
+    pub fail_low: u64,
+    pub fail_high: u64,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct Iteration {
+    pub depth: usize,
+    pub nodes: u64,
+    pub cumulative_nodes: u64,
+    pub seldepth: usize,
+}
+
 struct TimeKeeper<'a> {
+    stats: SearchStats,
     evaluations: EvalTable,
     evaluator: &'a Evaluator,
     accumulator: Option<Box<crate::nnue::Accumulator<'a>>>,
@@ -27,6 +52,7 @@ impl<'a> TimeKeeper<'a> {
     fn new(duration: Duration, evaluator: &'a Evaluator) -> Self {
         Self {
             evaluator,
+            stats: SearchStats::default(),
             evaluations: EvalTable::default(),
             accumulator: None,
             limit: u64::MAX,
@@ -92,6 +118,8 @@ impl SearchContext<'_> {
 }
 
 pub struct SearchInfo {
+    pub stats: SearchStats,
+    pub iterations: Vec<Iteration>,
     pub mv: Move,
     pub depth: usize,
     /// Maximum ply visited in the last completed iteration, including quiescence.
@@ -214,8 +242,10 @@ fn run<'a>(
     let mut context = start()?;
     let mut pv = Vec::new();
     let mut result = None;
+    let mut iterations = Vec::new();
     let mut previous = 0;
     for depth in 1..=MAX_MOVE {
+        let start_nodes = context.timer.nodes;
         context.timer.seldepth = 0;
         let node = Node {
             depth,
@@ -230,6 +260,12 @@ fn run<'a>(
             break;
         }
 
+        iterations.push(Iteration {
+            depth,
+            nodes: context.timer.nodes - start_nodes,
+            cumulative_nodes: context.timer.nodes,
+            seldepth: context.timer.seldepth,
+        });
         let best = &lines[index];
         previous = best.1;
         moves.slice_mut(0)[..=index].rotate_right(1);
@@ -242,6 +278,8 @@ fn run<'a>(
     let elapsed = context.timer.start.elapsed();
     let nodes = context.timer.nodes;
     Some(SearchInfo {
+        stats: context.timer.stats,
+        iterations,
         mv,
         depth,
         seldepth,
@@ -464,23 +502,27 @@ impl Node<'_> {
             ply: self.ply + 1,
             pv: self.pv.strip_prefix(&[mv]).unwrap_or_default(),
         };
-        let mut probe = |upper: Value, node: Node<'_>| {
+        let mut probe = |upper: Value, node: Node<'_>, context: &mut SearchContext| {
             search_node(position, -upper, -alpha, node, context, line).map(|v| -v)
         };
         let Probe::Scout(reduction) = mode else {
-            return probe(beta, child);
+            return probe(beta, child, context);
         };
         let scout = Node {
             depth: child.depth - reduction,
             ..child
         };
-        let mut score = probe(alpha + 1, scout)?;
+        if reduction > 0 {
+            context.timer.stats.lmr_probes += 1;
+        }
+        let mut score = probe(alpha + 1, scout, context)?;
         // Verify any reduced fail-high before accepting a cutoff.
         if reduction > 0 && score > alpha {
-            score = probe(alpha + 1, child)?;
+            context.timer.stats.lmr_researches += 1;
+            score = probe(alpha + 1, child, context)?;
         }
         if score > alpha && score < beta {
-            probe(beta, child)
+            probe(beta, child, context)
         } else {
             Some(score)
         }
@@ -507,6 +549,9 @@ fn search_iteration(
     };
     loop {
         let lines = search_root(moves, position, context, node, window)?;
+        if node.depth >= 4 {
+            context.timer.stats.aspiration_attempts += 1;
+        }
         // Keep the first move on ties. A later score may be an upper bound.
         let (index, best) = lines
             .iter()
@@ -514,8 +559,10 @@ fn search_iteration(
             .rev()
             .max_by_key(|(_, entry)| entry.1)?;
         if best.1 <= window.alpha && window.alpha > -VALUE_INF {
+            context.timer.stats.fail_low += 1;
             window.alpha = best.1.saturating_sub(margin).max(-VALUE_INF);
         } else if best.1 >= window.beta && window.beta < VALUE_INF {
+            context.timer.stats.fail_high += 1;
             window.beta = best.1.saturating_add(margin).min(VALUE_INF);
         } else {
             return Some((lines, index));
@@ -571,7 +618,10 @@ fn search_node(
     }
     let (key, history_key) = position.table_keys();
     let hit = context.table.probe(key);
+    context.timer.stats.tt_probes += 1;
+    context.timer.stats.tt_hits += u64::from(hit.is_some());
     if let Some(value) = hit.and_then(|entry| entry.cutoff(history_key, depth, alpha, beta)) {
+        context.timer.stats.tt_cutoffs += 1;
         return Some(value);
     }
     let original_alpha = alpha;
@@ -663,6 +713,8 @@ fn search_node(
                 .record_probe(position, ply, depth, mv, alpha >= beta);
         }
         if alpha >= beta {
+            context.timer.stats.beta_cutoffs += 1;
+            context.timer.stats.first_move_cutoffs += u64::from(index == 1);
             break;
         }
     }
@@ -691,6 +743,9 @@ fn qsearch(
     base: usize,
     keeper: &mut TimeKeeper,
 ) -> Option<Value> {
+    if keeper.nodes < keeper.limit {
+        keeper.stats.qnodes += 1;
+    }
     keeper.visit_node(base + ply)?;
     if let Some(result) = position.search_repetition(base + ply) {
         return Some(result.score(position.side));
@@ -1239,6 +1294,29 @@ mod tests {
         let mut keeper = TimeKeeper::new(Duration::MAX, &DEFAULT);
         qsearch(&mut position, -VALUE_INF, beta, 0, 0, &mut keeper).unwrap();
         assert!(keeper.nodes > 1);
+    }
+
+    #[test]
+    fn counters_include_interrupted_work_but_iterations_only_include_completed_depths() {
+        let mut p: Position = START.parse().unwrap();
+        let info = search_nodes(&mut p, 10000, &HYBRID).unwrap();
+        let mut total = 0;
+        for (index, it) in info.iterations.iter().enumerate() {
+            total += it.nodes;
+            assert_eq!(it.depth, index + 1);
+            assert_eq!(it.cumulative_nodes, total);
+        }
+        assert_eq!(info.iterations.len(), info.depth);
+        assert!(total <= info.nodes);
+        let stats = info.stats;
+        assert!(stats.qnodes > 0 && stats.qnodes < info.nodes);
+        assert!(stats.first_move_cutoffs > 0 && stats.first_move_cutoffs <= stats.beta_cutoffs);
+        assert!(stats.lmr_probes > 0 && stats.lmr_researches <= stats.lmr_probes);
+        assert!(stats.tt_cutoffs <= stats.tt_hits && stats.tt_hits <= stats.tt_probes);
+        assert_eq!(
+            stats.aspiration_attempts - stats.fail_low - stats.fail_high,
+            info.depth.saturating_sub(3) as u64
+        );
     }
 
     #[test]

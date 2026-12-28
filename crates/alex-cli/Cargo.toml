@@ -6,3 +6,4 @@ edition = "2021"
 [dependencies]
 alex = { workspace = true }
 nom = "7"
+serde_json = "1"

@@ -18,7 +18,7 @@ enum Command {
     IsReady,
     NewGame,
     Position(String, Vec<String>),
-    Go(f64),
+    Go(f64, bool),
     Perft(usize, bool),
 }
 
@@ -97,7 +97,8 @@ fn go(s: &str) -> IResult<&str, Command> {
     let (s, _) = tag("go")(s)?;
     let (s, _) = space1(s)?;
     let (s, time) = double(s)?;
-    Ok((s, Command::Go(time)))
+    let (s, stats) = opt(preceded(space1, tag("stats")))(s)?;
+    Ok((s, Command::Go(time, stats.is_some())))
 }
 
 fn perft(s: &str) -> IResult<&str, Command> {
@@ -130,7 +131,7 @@ fn main() {
                     Ok(p) => position = Some(p),
                     Err(error) => println!("{error}"),
                 },
-                Command::Go(time) => {
+                Command::Go(time, stats) => {
                     if let Some(position) = &mut position {
                         if let Some(result) = position.repetition() {
                             let outcome = match result {
@@ -145,6 +146,12 @@ fn main() {
                         }
                         let mv = search(position, time);
                         if let Some(info) = mv {
+                            if stats {
+                                println!(
+                                    "info stats {}",
+                                    serde_json::json!({"iterations":info.iterations,"stats":info.stats,"nodes":info.nodes})
+                                );
+                            }
                             println!(
                                 "info depth {} seldepth {} nodes {} nps {} time {} hashfull {}",
                                 info.depth,

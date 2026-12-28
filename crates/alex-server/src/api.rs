@@ -220,6 +220,8 @@ pub struct Go {
 
 #[derive(Serialize)]
 pub struct Bestmove {
+    stats: alex::search::SearchStats,
+    iterations: Vec<alex::search::Iteration>,
     mfen: String,
     depth: usize,
     seldepth: usize,
@@ -270,6 +272,8 @@ pub async fn post_bestmove(
         }
     }
     let mut best = Bestmove {
+        stats: Default::default(),
+        iterations: vec![],
         mfen: "resign".into(),
         depth: 0,
         seldepth: 0,
@@ -283,6 +287,8 @@ pub async fn post_bestmove(
     };
     if let Some(info) = info {
         best.mfen = move_to_mfen(info.mv, side);
+        best.stats = info.stats;
+        best.iterations = info.iterations;
         best.depth = info.depth;
         best.seldepth = info.seldepth;
         best.nodes = info.nodes;
