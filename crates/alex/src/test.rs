@@ -135,6 +135,27 @@ mod tests {
         true
     }
 
+    #[test]
+    fn only_enemy_archers_pin_the_prince() {
+        for (mfen, expected) in [
+            (
+                "1bgkpgb1/llhhhh2/6l1/5la1/2H1h3/1L1N2LL/L7/B2PKG1G b HRhn3 0 0",
+                true,
+            ),
+            ("3k4/8/8/8/8/8/8/b2PK3 b - 0 0", false),
+        ] {
+            let position = Position::from_str(mfen).unwrap();
+            let mv = position.read_move("D1C2".into()).unwrap();
+            let mut moves = MoveList::new();
+            moves.generate(&position, GenType::Legal);
+            assert_eq!(
+                moves.slice(0).iter().any(|m| m.mv == mv),
+                expected,
+                "{mfen}"
+            );
+        }
+    }
+
     fn random_move_once(rng: &mut Xoshiro256StarStar, count: usize) {
         let mut position =
             Position::from_str("bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0").unwrap();

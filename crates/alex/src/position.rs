@@ -55,20 +55,14 @@ impl StateInfo {
             change_bit!(blockers, (y - 1) * RANK_NB + x);
         }
         for pt in [PieceType::Archer1, PieceType::Archer2] {
-            for side in [Side::Black, Side::White] {
-                for sq2 in position.piece_list[!side as usize][pt as usize] {
-                    if sq2 == Square::NONE {
-                        break;
-                    }
-                    let line = KG_BITBOARD.between_bb[sq2 as usize][sq as usize];
-                    let occ = position.pieces() & line;
-                    if occ == 0 {
-                        continue;
-                    }
-                    // Tests whether there is just one piece between an archer and the crown.
-                    if occ & (occ - 1) == 0 {
-                        blockers |= occ;
-                    }
+            for archer in position.piece_list[!position.side as usize][pt as usize] {
+                if archer == Square::NONE {
+                    break;
+                }
+                let line = KG_BITBOARD.between_bb[archer as usize][sq as usize];
+                let occ = position.pieces() & line;
+                if occ.is_power_of_two() {
+                    blockers |= occ;
                 }
             }
         }
