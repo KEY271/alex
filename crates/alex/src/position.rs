@@ -328,6 +328,20 @@ impl Position {
         self.piece_list[side as usize][pt as usize][self.index[to as usize]] = to;
     }
 
+    /// Search-only pass. Isolate the synthetic path from game repetitions
+    /// and mark its table history so it cannot supply real score bounds.
+    pub(crate) fn null_position(&self) -> Self {
+        debug_assert_eq!(self.checkers(), 0);
+        // Keep changes to piece-list order from hypothetical captures local.
+        let mut passed = self.clone();
+        passed.states.clear();
+        passed.side = !self.side;
+        let mut state = StateInfo::new(&passed, passed.calculate_checkers());
+        state.history_key = 0xd7ad_72be_e913_4193;
+        passed.states.push(state);
+        passed
+    }
+
     pub fn do_move(&mut self, m: Move, checkers: Option<Bitboard>) {
         if is_demise(m) {
             self.demise[self.side as usize] += 1;

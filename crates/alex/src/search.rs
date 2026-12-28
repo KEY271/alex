@@ -66,6 +66,7 @@ impl<'a> TimeKeeper<'a> {
 }
 
 struct SearchContext<'a> {
+    null_disabled: bool,
     timer: TimeKeeper<'a>,
     ordering: MoveOrdering,
     table: Table,
@@ -74,6 +75,7 @@ struct SearchContext<'a> {
 impl SearchContext<'_> {
     fn new(duration: Duration) -> Self {
         Self {
+            null_disabled: false,
             ordering: MoveOrdering::new(),
             table: Table::new(),
             timer: TimeKeeper::new(duration, &HYBRID),
@@ -129,6 +131,7 @@ fn training_context(nodes: u64, evaluator: &Evaluator) -> SearchContext<'_> {
             limit: nodes,
             ..TimeKeeper::new(Duration::MAX, evaluator)
         },
+        null_disabled: false,
         ordering: MoveOrdering::new(),
         table: Table::with_slots(1 << 13),
     }
@@ -334,6 +337,65 @@ impl Node<'_> {
         }
     }
 
+    // A pass is useful only when the opponent cannot refute the static
+    // advantage. Disable nested passes throughout the probe and verification.
+    fn null_cutoff(
+        self,
+        position: &mut Position,
+        window: Window,
+        context: &mut SearchContext,
+    ) -> Option<bool> {
+        let Window { alpha, beta } = window;
+        let mobile = position.pieces_side(position.side) & !position.pieces_pt(PieceType::Arrow);
+        if context.null_disabled
+            || self.depth < 5
+            || self.ply < 2
+            || beta != alpha + 1
+            || alpha <= -VALUE_WIN + 1
+            || beta >= VALUE_WIN - 1
+            || position.checkers() != 0
+            || mobile.count_ones() < 4
+            || context.timer.evaluate(position) < beta
+        {
+            return Some(false);
+        }
+
+        let depth = self.depth - 3 - self.depth / 5;
+        context.null_disabled = true;
+        context.ordering.set_previous(self.ply + 1, None);
+        let probe = search_node(
+            &mut position.null_position(),
+            -beta,
+            -alpha,
+            Node {
+                depth,
+                ply: self.ply + 1,
+                pv: &[],
+            },
+            context,
+            &mut Line::new(),
+        );
+        let result = match probe {
+            None => None,
+            Some(score) if -score < beta => Some(false),
+            Some(_) if self.depth < 8 => Some(true),
+            Some(_) => search_node(
+                position,
+                alpha,
+                beta,
+                Node {
+                    depth: depth + 1,
+                    ..self
+                },
+                context,
+                &mut Line::new(),
+            )
+            .map(|score| score >= beta),
+        };
+        context.null_disabled = false;
+        result
+    }
+
     // Scale with depth and move number. Give special moves and wide
     // windows one extra ply each, and always leave at least one reply.
     fn reduction(self, mv: Move, index: usize, pv_node: bool) -> usize {
@@ -525,6 +587,9 @@ fn search_node(
                 return Some(beta);
             };
             quiet_limit = limit;
+            if node.null_cutoff(position, Window { alpha, beta }, context)? {
+                return Some(beta);
+            }
         }
 
         if quiets >= quiet_limit && bestvalue > -VALUE_WIN && position.can_skip_quiet(mv) {
@@ -918,6 +983,59 @@ mod tests {
             let mv = position.read_move(action.into()).unwrap();
             assert_eq!(node.reduction(mv, 3, false), 0, "{action}");
             assert_eq!(node.reduction(mv, 20, false), 2, "{action}");
+        }
+    }
+
+    #[test]
+    fn null_probe_isolated_and_unwound_even_on_timeout() {
+        let mut p: Position = START.parse().unwrap();
+        play(&mut p, &["A2A3", "A7A6"]);
+        let original = p.clone();
+        let node = Node {
+            depth: 5,
+            ply: 2,
+            pv: &[],
+        };
+        let window = Window {
+            alpha: -15001,
+            beta: -15000,
+        };
+        {
+            let q = p.null_position();
+            assert_eq!(q.side, !original.side);
+            assert_eq!(q.states.len(), 1);
+            assert_eq!(q.table_keys().0, q.zobrist_key());
+            assert_ne!(q.table_keys().1, 0);
+            assert_eq!(q.repetition(), None);
+        }
+        for (budget, expected) in [(0, None), (1000, Some(true))] {
+            let mut context = training_context(budget, &HYBRID);
+            assert_eq!(node.null_cutoff(&mut p, window, &mut context), expected);
+            assert!(!context.null_disabled);
+            assert!(p == original);
+        }
+    }
+
+    #[test]
+    fn null_move_guards_sparse_positions_checks_and_wide_windows() {
+        let mut context = training_context(1000, &HYBRID);
+        for (mfen, width) in [
+            (KNIGHT, 1),
+            ("3kb3/8/8/8/8/8/8/B2PKG1N b - 0 0", 1),
+            (START, 2),
+        ] {
+            let mut p: Position = mfen.parse().unwrap();
+            let window = Window {
+                alpha: -15000 - width,
+                beta: -15000,
+            };
+            let node = Node {
+                depth: 6,
+                ply: 2,
+                pv: &[],
+            };
+            assert_eq!(node.null_cutoff(&mut p, window, &mut context), Some(false));
+            assert_eq!(context.timer.nodes, 0);
         }
     }
 
