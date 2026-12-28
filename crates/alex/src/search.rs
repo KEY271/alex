@@ -16,6 +16,10 @@ use super::{
 #[derive(Default, Clone, Copy, Debug, serde::Serialize)]
 pub struct SearchStats {
     pub qnodes: u64,
+    pub qtt_probes: u64,
+    pub qtt_cutoffs: u64,
+    pub q_futility_prunes: u64,
+    pub q_see_prunes: u64,
     pub beta_cutoffs: u64,
     pub first_move_cutoffs: u64,
     pub lmr_probes: u64,
@@ -41,6 +45,7 @@ struct TimeKeeper<'a> {
     visited: u64,
     static_scores: [Option<Value>; MAX_PLY],
     stats: SearchStats,
+    qtable: Option<Table>,
     evaluations: EvalTable,
     evaluator: &'a Evaluator,
     accumulator: Option<Box<crate::nnue::Accumulator<'a>>>,
@@ -58,6 +63,7 @@ impl<'a> TimeKeeper<'a> {
             visited: 0,
             static_scores: [None; MAX_PLY],
             stats: SearchStats::default(),
+            qtable: None,
             evaluations: EvalTable::default(),
             accumulator: None,
             limit: u64::MAX,
@@ -811,6 +817,46 @@ fn qsearch(
         return Some(0);
     }
 
+    // Only reuse selective bounds in other zero-window probes.
+    let (key, history) = position.table_keys();
+    let scout = beta == alpha + 1;
+    if scout {
+        keeper.stats.qtt_probes += 1;
+        if let Some(entry) = keeper.qtable.as_ref().and_then(|table| table.probe(key)) {
+            if let Some(value) = entry.cutoff(history, 0, alpha, beta) {
+                keeper.stats.qtt_cutoffs += 1;
+                keeper.visited |= entry.visited;
+                return Some(value);
+            }
+        }
+    }
+    let parent = std::mem::take(&mut keeper.visited);
+    let result = quiescence_moves(position, alpha, beta, ply, base, keeper);
+    if let Some(value) = result.filter(|_| scout) {
+        let mut entry = Entry::new(key, history, 0, 0, value, alpha, beta);
+        entry.visited = keeper.visited;
+        let slots = if keeper.limit == u64::MAX {
+            1 << 17
+        } else {
+            1 << 12
+        };
+        keeper
+            .qtable
+            .get_or_insert_with(|| Table::with_slots(slots))
+            .store(entry);
+    }
+    keeper.visited |= parent;
+    result
+}
+
+fn quiescence_moves(
+    position: &mut Position,
+    alpha: Value,
+    beta: Value,
+    ply: usize,
+    base: usize,
+    keeper: &mut TimeKeeper,
+) -> Option<Value> {
     // In check we must search evasions, even if the static score exceeds beta.
     let in_check = position.checkers() != 0;
     let mut best = if in_check {
@@ -821,6 +867,7 @@ fn qsearch(
     if best >= beta {
         return Some(best);
     }
+    let stand_pat = best;
     let mut alpha = alpha.max(best);
     let mut picker = MovePicker::qsearch();
     while let Some(mv) = picker.next_move(position) {
@@ -832,12 +879,21 @@ fn qsearch(
             && beta == alpha + 1
             && !is_demise(mv)
             && position.checkers() == 0
-            && crate::see::losing_capture(position, mv)
-            && position.search_repetition(base + ply + 1).is_none()
+            && alpha > -VALUE_WIN
+            && beta < VALUE_WIN
         {
-            keeper.visited |= crate::position::history_bit(position.table_keys().0);
-            position.undo_move(mv);
-            continue;
+            // Capturing changes both board material and the hand.
+            let gain = 2 * crate::see::VALUES[get_capture(mv) as usize];
+            let futile = i32::from(stand_pat) + gain + 240 <= i32::from(alpha);
+            if (futile || crate::see::losing_capture(position, mv))
+                && position.search_repetition(base + ply + 1).is_none()
+            {
+                keeper.stats.q_futility_prunes += u64::from(futile);
+                keeper.stats.q_see_prunes += u64::from(!futile);
+                keeper.visited |= crate::position::history_bit(position.table_keys().0);
+                position.undo_move(mv);
+                continue;
+            }
         }
         let child = qsearch(position, -beta, -alpha, ply + 1, base, keeper);
         position.undo_move(mv);
@@ -1368,6 +1424,20 @@ mod tests {
             Some(expected)
         );
         assert!(keeper.nodes > 1);
+    }
+
+    #[test]
+    fn quiescence_bounds_and_capture_margins_only_apply_to_scouts() {
+        let mut p: Position = "7k/8/8/8/8/2l5/8/1N5K b - 0 0".parse().unwrap();
+        let mut timer = TimeKeeper::new(Duration::MAX, &DEFAULT);
+        let a = eval(&p) + 1000;
+        for _ in 0..2 {
+            assert!(qsearch(&mut p, a, a + 1, 0, 0, &mut timer).unwrap() <= a);
+        }
+        assert_eq!(timer.stats.q_futility_prunes, 1);
+        assert_eq!(timer.stats.qtt_cutoffs, 1);
+        assert!(qsearch(&mut p, -VALUE_INF, VALUE_INF, 0, 0, &mut timer).unwrap() > eval(&p));
+        assert_eq!(timer.stats.qtt_cutoffs, 1);
     }
 
     #[test]
