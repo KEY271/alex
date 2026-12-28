@@ -37,6 +37,7 @@ pub struct Iteration {
 }
 
 struct TimeKeeper<'a> {
+    static_scores: [Option<Value>; MAX_PLY],
     stats: SearchStats,
     evaluations: EvalTable,
     evaluator: &'a Evaluator,
@@ -52,6 +53,7 @@ impl<'a> TimeKeeper<'a> {
     fn new(duration: Duration, evaluator: &'a Evaluator) -> Self {
         Self {
             evaluator,
+            static_scores: [None; MAX_PLY],
             stats: SearchStats::default(),
             evaluations: EvalTable::default(),
             accumulator: None,
@@ -196,6 +198,7 @@ pub fn search_candidates(
         let node = Node {
             depth,
             ply: 0,
+            cut_node: false,
             pv: &[],
         };
         let mut best = Vec::with_capacity(k + 1);
@@ -250,6 +253,7 @@ fn run<'a>(
         let node = Node {
             depth,
             ply: 0,
+            cut_node: false,
             pv: &pv,
         };
         let Some((lines, index)) = search_iteration(&moves, position, &mut context, node, previous)
@@ -343,6 +347,7 @@ impl Window {
 struct Node<'a> {
     depth: usize,
     ply: usize,
+    cut_node: bool,
     pv: &'a [Move],
 }
 
@@ -352,6 +357,12 @@ enum Probe {
 }
 
 impl Node<'_> {
+    // A missing comparison (root or check) gets the usual margins.
+    fn improving(self, timer: &TimeKeeper) -> Option<bool> {
+        let previous = timer.static_scores[self.ply.checked_sub(2)?]?;
+        Some(timer.static_scores[self.ply]? > previous)
+    }
+
     // None means a reverse futility cutoff. Otherwise the first move is
     // always searched, and the limit counts only subsequent quiet moves.
     fn quiet_limit(
@@ -373,13 +384,20 @@ impl Node<'_> {
         {
             return Some(usize::MAX);
         }
-        let eval = timer.evaluate(position);
-        if eval >= beta + 220 * self.depth as Value {
+        let eval = timer.static_scores[self.ply].unwrap();
+        let improving = self.improving(timer);
+        let aggressive = self.cut_node && improving == Some(false);
+        let margin = match improving {
+            Some(true) => 260,
+            _ if aggressive => 180,
+            _ => 220,
+        };
+        if eval >= beta + margin * self.depth as Value {
             None
         } else if eval.saturating_add(240 * self.depth as Value) <= alpha {
             Some(self.depth)
         } else {
-            Some(3 + self.depth * self.depth)
+            Some((3 + self.depth * self.depth) / if aggressive { 2 } else { 1 })
         }
     }
 
@@ -416,6 +434,7 @@ impl Node<'_> {
             Node {
                 depth,
                 ply: self.ply + 1,
+                cut_node: false,
                 pv: &[],
             },
             context,
@@ -500,6 +519,7 @@ impl Node<'_> {
         let child = Node {
             depth: self.depth - 1,
             ply: self.ply + 1,
+            cut_node: beta == alpha + 1 && !self.cut_node,
             pv: self.pv.strip_prefix(&[mv]).unwrap_or_default(),
         };
         let mut probe = |upper: Value, node: Node<'_>, context: &mut SearchContext| {
@@ -510,6 +530,7 @@ impl Node<'_> {
         };
         let scout = Node {
             depth: child.depth - reduction,
+            cut_node: true,
             ..child
         };
         if reduction > 0 {
@@ -519,7 +540,14 @@ impl Node<'_> {
         // Verify any reduced fail-high before accepting a cutoff.
         if reduction > 0 && score > alpha {
             context.timer.stats.lmr_researches += 1;
-            score = probe(alpha + 1, child, context)?;
+            score = probe(
+                alpha + 1,
+                Node {
+                    cut_node: !self.cut_node,
+                    ..child
+                },
+                context,
+            )?;
         }
         if score > alpha && score < beta {
             probe(beta, child, context)
@@ -606,7 +634,7 @@ fn search_node(
     context: &mut SearchContext,
     pline: &mut Line,
 ) -> Option<Value> {
-    let Node { depth, ply, pv } = node;
+    let Node { depth, ply, pv, .. } = node;
     pline.size = 0;
     // Count the horizon node only once, in qsearch.
     if depth == 0 {
@@ -637,6 +665,7 @@ fn search_node(
     let mut index = 0;
     let mut quiets = 0;
     let in_check = position.checkers() != 0;
+    context.timer.static_scores[ply] = (!in_check).then(|| context.timer.evaluate(position));
     let pv_node = beta != alpha + 1;
     let mut quiet_limit = usize::MAX;
     while let Some(mv) = picker.next_ordered(position, Some((&context.ordering, ply))) {
@@ -853,6 +882,7 @@ mod tests {
             let node = Node {
                 depth,
                 ply: 5,
+                cut_node: false,
                 pv: &[],
             };
             assert_eq!(
@@ -993,6 +1023,7 @@ mod tests {
         let node = Node {
             depth: 2,
             ply: 0,
+            cut_node: false,
             pv: &[],
         };
         let (lines, index) =
@@ -1010,6 +1041,7 @@ mod tests {
         let node = Node {
             depth: 4,
             ply: 0,
+            cut_node: false,
             pv: &[],
         };
         let expected = search_root(
@@ -1033,11 +1065,39 @@ mod tests {
     }
 
     #[test]
+    fn improving_and_cut_prediction_adjust_quiet_budgets() {
+        let p: Position = START.parse().unwrap();
+        let mut timer = TimeKeeper::new(Duration::MAX, &HYBRID);
+        let node = Node {
+            depth: 3,
+            ply: 3,
+            pv: &[],
+            cut_node: true,
+        };
+        let window = Window { alpha: 0, beta: 1 };
+        timer.static_scores[3] = Some(0);
+        assert_eq!(node.improving(&timer), None);
+        timer.static_scores[1] = Some(-1);
+        assert_eq!(node.quiet_limit(&p, window, &mut timer), Some(12));
+        timer.static_scores[1] = Some(1);
+        assert_eq!(node.quiet_limit(&p, window, &mut timer), Some(6));
+        assert_eq!(
+            Node {
+                cut_node: false,
+                ..node
+            }
+            .quiet_limit(&p, window, &mut timer),
+            Some(12)
+        );
+    }
+
+    #[test]
     fn reductions_scale_with_depth_and_move_order() {
         let position: Position = "3k4/8/8/8/8/8/R7/B2PK3 b R2A 0 0".parse().unwrap();
         let node = Node {
             depth: 6,
             ply: 1,
+            cut_node: false,
             pv: &[],
         };
         let quiet = position.read_move("E1E2".into()).unwrap();
@@ -1070,6 +1130,7 @@ mod tests {
         let node = Node {
             depth: 5,
             ply: 2,
+            cut_node: false,
             pv: &[],
         };
         let window = Window {
@@ -1108,6 +1169,7 @@ mod tests {
             let node = Node {
                 depth: 6,
                 ply: 2,
+                cut_node: false,
                 pv: &[],
             };
             assert_eq!(node.null_cutoff(&mut p, window, &mut context), Some(false));
@@ -1120,6 +1182,7 @@ mod tests {
         let node = Node {
             depth: 1,
             ply: 2,
+            cut_node: false,
             pv: &[],
         };
         for (mfen, width, cutoff) in [
@@ -1189,6 +1252,7 @@ mod tests {
         let node = Node {
             depth: 1,
             ply: 2,
+            cut_node: false,
             pv: &[],
         };
         let mut context = training_context(1000, &HYBRID);
@@ -1206,6 +1270,7 @@ mod tests {
         let node = Node {
             depth: 3,
             ply: 1,
+            cut_node: false,
             pv: &[],
         };
         for (alpha, beta, expected_depth) in [
@@ -1246,6 +1311,7 @@ mod tests {
         let node = Node {
             depth: 1,
             ply: 0,
+            cut_node: false,
             pv: &[],
         };
         let score = node.search_root_move(
@@ -1357,6 +1423,7 @@ mod tests {
         let node = Node {
             depth: 2,
             ply: 1,
+            cut_node: false,
             pv: &[],
         };
         let mut line = Line::new();
@@ -1407,6 +1474,7 @@ mod tests {
         let node = Node {
             depth: 1,
             ply: 1,
+            cut_node: false,
             pv: &[],
         };
         context.timer.nodes = 254;
