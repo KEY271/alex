@@ -6,9 +6,12 @@ const positionSlice = createSlice({
     name: "position",
     initialState: null as Game | null,
     reducers: {
-        received: (_, action: PayloadAction<Game>) => action.payload
+        received: (_, action: PayloadAction<Game>) => action.payload,
+        searched(state, action: PayloadAction<number>) {
+            if (state) state.evaluations[state.current].search_value = action.payload;
+        }
     }
 });
 
-export const { received } = positionSlice.actions;
+export const { received, searched } = positionSlice.actions;
 export default positionSlice.reducer;

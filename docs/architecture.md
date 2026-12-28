@@ -21,7 +21,7 @@ See the [README](../README.md#running-the-gui) for setup. In a normal build, `ju
 ## How the GUI plays a move
 
 1. On startup, `App` calls `GET /api/game`. The server's `Game::snapshot` returns the current position, game record, legal moves, check status and a Japanese `repetition` message (`null` while play continues). [connect.ts](../client/src/utils/connect.ts) defines the request helper and response types.
-2. The `Position` class in [game.ts](../client/src/utils/game.ts) decodes the [MFEN](mfen.md) for display. [board.tsx](../client/src/components/board.tsx) filters the server's `legal` array by the selected piece and highlights destinations. If several moves lead to the same square, the GUI offers a choice.
+2. The `Position` class in [game.ts](../client/src/utils/game.ts) decodes the [MFEN](mfen.md) for display. [board.tsx](../client/src/components/board.tsx) filters the server's `legal` array by the selected piece and highlights destinations. The board skips combined crown transfers. Human players use the separate transfer button. The only move choices are moving or shooting with an archer and selecting the arrow load for an archer drop.
 3. `App.commitMove` sends the move and current `revision` to `POST /api/move`. The server checks the revision, then `Game::play` matches the string against the legal moves for the position.
 4. The server records the move together with the side that played it, applies it with `Position::do_move`, increments `current` and `revision`, and returns a new snapshot. The GUI updates Redux and renders the new position.
 
@@ -35,6 +35,7 @@ All requests share one `Game` through `Arc<Mutex<Game>>`. Every tab uses the sam
 |---|---|
 | `startpos` | MFEN of the starting position. |
 | `moves` | Entire record, including any continuation after the current position. Stored as `(Move, Side)` pairs and returned as strings. |
+| `evaluations` | One entry per position, starting at index zero. Each contains the Stage 5 `static_value` and an optional `search_value`, both from Black's perspective. |
 | `current` | Number of entries applied from the beginning. Zero denotes the starting position and `moves.len()` the end of the record. |
 | `position` | Result of applying `moves[..current]` to `startpos`. Returned as `mfen`. |
 | `revision` | Version number incremented when playing a move, setting the current index, or setting up a position. |
@@ -57,6 +58,10 @@ The GUI sends the last known `revision` with updates and analysis requests. If i
 
 ## Position analysis
 
+The server evaluates each new position once and keeps the scores when the cursor moves. Replacing a continuation drops its evaluations. A successful search of the current position caches its score at `current` after the revision check. This leaves the revision unchanged. Searches with an explicit `mfen` bypass this cache. The GUI updates the current graph point immediately from the search response.
+
+Match settings belong to the browser tab. Each time the GUI receives a new position during a match, it checks the side to move in the MFEN. For an engine turn it searches and submits the chosen move using the usual revision checks. Stopping a match aborts the pending browser request. A search already running on the server can finish, but the browser will not submit its move. Errors and terminal positions return the tab to review mode.
+
 The Analyze button sends the time limit (0.1–100 seconds) and revision to `POST /api/bestmove`.
 
 1. Under the game lock, the server clones the current position and records the revision. If the request supplies an explicit `mfen`, the server parses that position instead.
@@ -66,7 +71,7 @@ The Analyze button sends the time limit (0.1–100 seconds) and revision to `POS
 
 The API and CLI report `depth` for the last completed iteration and `seldepth` for the deepest ply visited in that iteration, including quiescence. Total visits (`nodes`), nodes per second (`nps`), and elapsed milliseconds (`elapsed_ms` in the API, `time` in the CLI) include retries and interrupted work. The timer starts after evaluation and search table initialization. The GUI converts table occupancy (`hashfull`) from parts per thousand to a percentage.
 
-Play best move reuses the current analysis or runs a new search, then follows the usual move submission path. If the root position has no legal moves or the first search iteration fails to finish in time, `search` returns `None`. The API result `resign` alone therefore cannot establish checkmate.
+In match mode, Alex submits the search result through the usual move submission path. If the root position has no legal moves or the first search iteration fails to finish in time, `search` returns `None`. The API result `resign` alone therefore cannot establish checkmate.
 
 ## Engine modules
 

@@ -1,12 +1,14 @@
 import { useState } from "react";
 import { Game } from "../utils/connect";
-import { PieceType, Position, Side, square, squares } from "../utils/game";
+import { PieceType, Position, Side, sideName, square, squares } from "../utils/game";
 import Dialog from "./Dialog";
 import Piece from "./Piece";
 
 type Props = {
     game: Game;
     position: Position;
+    flipped: boolean;
+    disabled: boolean;
     play: (move: string) => void;
 };
 
@@ -20,39 +22,37 @@ const handPieces = [
 ] as const;
 
 function option(move: string) {
-    const base = move.replace(/D$/, "");
-    let label = base.endsWith("S") ? "射撃" : "移動";
-    if (base.length === 3) {
-        const arrows = "ABC".indexOf(base[2].toUpperCase());
-        label = arrows < 0 ? "打つ" : "矢 " + arrows + " 本";
-    }
-    return move.endsWith("D") ? "譲位＋" + label : label;
+    if (move.length === 3) return "矢 " + "ABC".indexOf(move[2].toUpperCase()) + " 本";
+    return move.endsWith("S") ? "射撃" : "移動";
 }
 
-export default function Board({ game, position, play }: Props) {
+export default function Board({ game, position, play, flipped, disabled }: Props) {
     const [selected, select] = useState("");
     const [choices, setChoices] = useState<string[]>([]);
     const last = squares(game.moves[game.current - 1] ?? "");
     const targets = new Map<string, string[]>();
     for (const move of game.legal) {
-        if (!selected || move === "D") continue;
-        const base = move.replace(/D$/, "");
-        const drop = base.length === 3;
-        const source = drop ? base[2].toUpperCase().replace(/[BC]/, "A") : base.slice(0, 2);
+        // Human players transfer the crown explicitly before choosing a move.
+        if (!selected || move.endsWith("D")) continue;
+        const drop = move.length === 3;
+        const source = drop ? move[2].toUpperCase().replace(/[BC]/, "A") : move.slice(0, 2);
         if (source !== selected) continue;
-        const dest = drop ? base.slice(0, 2) : base.slice(2, 4);
+        const dest = drop ? move.slice(0, 2) : move.slice(2, 4);
         targets.set(dest, [...(targets.get(dest) ?? []), move]);
     }
 
+    const top = flipped ? Side.Black : Side.White;
+    const bottom = flipped ? Side.White : Side.Black;
     const board = Array.from({ length: 64 }, (_, i) => {
-        const iy = 7 - Math.floor(i / 8);
-        const j = iy * 8 + (i % 8);
+        const index = flipped ? 63 - i : i;
+        const iy = 7 - Math.floor(index / 8);
+        const j = iy * 8 + (index % 8);
         const coord = square(j);
         const [pt, side] = position.board[j];
         const options = targets.get(coord);
         const onClick = () => {
             if (options) {
-                if (options.length === 1 && !options[0].endsWith("D")) play(options[0]);
+                if (options.length === 1) play(options[0]);
                 else setChoices(options);
             } else select(side === position.side && selected !== coord ? coord : "");
         };
@@ -61,12 +61,13 @@ export default function Board({ game, position, play }: Props) {
         return (
             <div
                 key={j}
-                data-border={iy == 3 || iy == 5}
+                data-border={Math.floor(i / 8) === 2 || Math.floor(i / 8) === 4}
                 className="box-border border-b-2 border-r-2 border-black bg-[bisque] data-[border=true]:border-b-red-600">
                 <button
                     aria-label={coord}
+                    disabled={disabled}
                     onClick={onClick}
-                    data-rev={side == Side.White}
+                    data-rev={side === top}
                     data-piece={side == position.side || !!options}
                     data-selected={selected === coord}
                     data-movable={!!options}
@@ -81,7 +82,7 @@ export default function Board({ game, position, play }: Props) {
             </div>
         );
     });
-    const file = [..."ABCDEFGH"].map((v, i) => {
+    const file = [...(flipped ? "HGFEDCBA" : "ABCDEFGH")].map((v, i) => {
         return (
             <div key={i} className="flex select-none items-center justify-center">
                 {v}
@@ -93,7 +94,7 @@ export default function Board({ game, position, play }: Props) {
         .map((_, i) => {
             return (
                 <div key={i} className="flex select-none items-center justify-center">
-                    {8 - i}
+                    {flipped ? i + 1 : 8 - i}
                 </div>
             );
         });
@@ -105,7 +106,7 @@ export default function Board({ game, position, play }: Props) {
                 <button
                     key={pt}
                     aria-label={name}
-                    disabled={!n || side !== position.side}
+                    disabled={disabled || !n || side !== position.side}
                     data-selected={side === position.side && selected === code}
                     className="flex w-fit data-[selected=true]:bg-red-500"
                     onClick={() => select(selected === code ? "" : code)}>
@@ -117,18 +118,15 @@ export default function Board({ game, position, play }: Props) {
             );
         });
     };
-    const [isDemiseDialogOpen, setDemiseDialogOpen] = useState(false);
     const demise = (side: Side) => {
-        const disabled = side !== position.side || !game.legal.includes("D");
+        const unavailable = disabled || side !== position.side || !game.legal.includes("D");
         return (
             <button
-                data-rev={side == Side.White}
-                disabled={disabled}
+                data-rev={side === top}
+                disabled={unavailable}
                 className="border border-black bg-gray-200 p-1 data-[rev=true]:rotate-180
                     hover:[&:not([disabled])]:bg-[lightsalmon]"
-                onClick={() => {
-                    setDemiseDialogOpen(true);
-                }}>
+                onClick={() => play("D")}>
                 譲位
             </button>
         );
@@ -136,7 +134,7 @@ export default function Board({ game, position, play }: Props) {
     return (
         <>
             <Dialog
-                text="指し手を選択"
+                text={selected === "A" ? "弓に装填する矢の本数" : "移動または射撃を選択"}
                 isOpen={choices.length > 0}
                 onClose={() => setChoices([])}
                 candidates={[...choices.map((move): [string, string] => [option(move), move]), ["取消", ""]]}
@@ -145,33 +143,18 @@ export default function Board({ game, position, play }: Props) {
                     if (move) play(move);
                 }}
             />
-            <Dialog
-                text="本当に譲位しますか？"
-                isOpen={isDemiseDialogOpen}
-                onClose={() => {
-                    setDemiseDialogOpen(false);
-                }}
-                candidates={[
-                    ["はい", true],
-                    ["いいえ", false]
-                ]}
-                action={(yes) => () => {
-                    setDemiseDialogOpen(false);
-                    if (yes) play("D");
-                }}
-            />
             <div className="board-layout flex w-fit gap-2">
                 <div className="flex h-full rotate-180 flex-col justify-end gap-1">
                     <div
-                        data-show={position.side == Side.White}
+                        data-show={position.side === top}
                         className="rotate-180 border border-black bg-blue-700 text-center text-white
                             data-[show=false]:hidden">
-                        後手番
+                        {sideName(top)}番
                     </div>
-                    <div className="rotate-180 border border-black bg-white px-1">☖ 後手</div>
-                    {demise(Side.White)}
+                    <div className="rotate-180 border border-black bg-white px-1">{flipped ? "☗ 先手" : "☖ 後手"}</div>
+                    {demise(top)}
                     <div className="hand grid h-[calc((100%-40px)/8*6)] w-fit grid-rows-6 bg-[goldenrod]">
-                        {hand(Side.White)}
+                        {hand(top)}
                     </div>
                 </div>
                 <div className="flex aspect-square h-full flex-col bg-[bisque]">
@@ -189,14 +172,14 @@ export default function Board({ game, position, play }: Props) {
                 </div>
                 <div className="flex h-full flex-col justify-end gap-1">
                     <div
-                        data-show={position.side == Side.Black}
+                        data-show={position.side === bottom}
                         className="border border-black bg-blue-700 text-center text-white data-[show=false]:hidden">
-                        先手番
+                        {sideName(bottom)}番
                     </div>
-                    <div className="border border-black bg-white px-1">☗ 先手</div>
-                    {demise(Side.Black)}
+                    <div className="border border-black bg-white px-1">{flipped ? "☖ 後手" : "☗ 先手"}</div>
+                    {demise(bottom)}
                     <div className="hand grid h-[calc((100%-40px)/8*6)] w-fit grid-rows-6 bg-[goldenrod]">
-                        {hand(Side.Black)}
+                        {hand(bottom)}
                     </div>
                 </div>
             </div>

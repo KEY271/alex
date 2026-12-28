@@ -2,6 +2,7 @@ export type Game = {
     mfen: string;
     startpos: string;
     moves: string[];
+    evaluations: { static_value: number; search_value: number | null }[];
     current: number;
     revision: number;
     legal: string[];
@@ -23,12 +24,13 @@ export type Analysis = {
 
 export class Conflict extends Error {}
 
-export async function request<T>(endpoint: string, body?: object): Promise<T> {
+export async function request<T>(endpoint: string, body?: object, signal?: AbortSignal): Promise<T> {
     const response = await fetch(
         "/api/" + endpoint,
         body
             ? {
                   method: "POST",
+                  signal,
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify(body)
               }

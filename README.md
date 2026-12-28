@@ -30,14 +30,16 @@ just run
 
 Open http://127.0.0.1:3001. For development, run `cargo run --release --bin alex-server -- --server-only` and `just dev` in separate terminals. Vite proxies `/api` to the Rust server.
 
-## Reviewing and analyzing a game
+## Playing and reviewing a game
 
-The GUI is in Japanese. The three buttons beside the move list are **Reset**, **Play best move**, and **Analyze**, from top to bottom.
+The Japanese GUI opens in review mode. The two buttons beside the move list are **Reset** and **Analyze**.
 
+- **Play a match.** Choose a human or Alex for Black and White in the top bar, set the search time per move and start from the displayed position. The default is human Black against Alex. When you play White against Alex, the board turns to face you. You can also play locally with two humans or watch two engines. Stop the match to review the record. Reloading the page also returns to review mode.
+- **Read the evaluation graph.** The blue line shows the static Stage 5 NNUE score for each position. Orange dots show the latest completed search at each position, before the suggested move. Positive values favor Black. Hover to inspect a score and click to jump to that position in review mode. The vertical marker tracks the displayed position.
 - **Play a move.** Select a piece on the board or in hand, then click a highlighted square. If several moves are possible, choose between moving and shooting or select how many arrows to load into an archer.
 - **Review the game.** Click a move to see the position immediately after it. Use the left and right arrow keys to step through the record, or Home and End to jump to either end. A standalone crown transfer occupies one row and leaves the same player to move.
 - **Change the continuation.** Replaying the next recorded move advances one row. Playing a different move replaces the rest of the record after confirmation.
-- **Analyze a position.** Analyze shows the best move, score from the perspective of the side to move, search depth, and principal variation without changing the position. Play best move makes that move. If there is no analysis for the current position or you changed the time limit, it runs a search first.
+- **Analyze a position.** Analyze shows the best move, score from the perspective of the side to move, search depth, and principal variation without changing the position.
 
 The server keeps one game record in memory. All tabs share the record and the current position. Reloading the page retrieves the latest state. Resetting the game or stopping the server clears the record.
 

@@ -71,8 +71,8 @@ A crown transfer changes which piece must be protected. Both pieces keep their p
 
 Alex records crown transfers in two ways.
 
-- **Standalone transfer.** Use the crown transfer button beside your pieces in hand. This is available even outside check. The transfer adds one row to the record, and you still have the move.
-- **Transfer combined with a move.** When in check, you can transfer the crown and then make a move as a single entry. Choosing a combined action in the GUI passes the turn to your opponent once the move is complete. The engine considers this form of transfer during search.
+- **Standalone transfer.** To transfer the crown, press the button beside your pieces in hand before selecting a move. The transfer takes effect immediately. This is available even outside check. The transfer adds one row to the record, and you still have the move.
+- **Transfer combined with a move.** When in check, Alex can transfer the crown and make a move in a single entry. The GUI displays these engine moves in the record.
 
 ## End of the game
 

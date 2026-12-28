@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use alex::{
+    eval::STAGE5,
     movegen::{GenType, MoveList},
     position::{Position, Repetition},
     search::search,
@@ -18,18 +19,50 @@ pub struct Game {
     position: Position,
     startpos: String,
     moves: Vec<(Move, Side)>,
+    evaluations: Vec<Evaluation>,
     current: usize,
     revision: u64,
 }
 
+// Index zero is the starting position. Both scores favor Black when positive.
+#[derive(Clone, Serialize, Debug, PartialEq)]
+struct Evaluation {
+    static_value: Value,
+    search_value: Option<Value>,
+}
+
+fn black_score(side: Side, value: Value) -> Value {
+    if side == Side::Black {
+        value
+    } else {
+        -value
+    }
+}
+
+impl Evaluation {
+    fn new(position: &Position) -> Self {
+        Self {
+            static_value: black_score(position.side, STAGE5.evaluate(position)),
+            search_value: None,
+        }
+    }
+}
+
 impl Default for Game {
     fn default() -> Self {
+        Self::new(INITIAL.into(), INITIAL.parse().unwrap(), 0)
+    }
+}
+
+impl Game {
+    fn new(startpos: String, position: Position, revision: u64) -> Self {
         Self {
-            position: INITIAL.parse().unwrap(),
-            startpos: INITIAL.into(),
+            evaluations: vec![Evaluation::new(&position)],
+            position,
+            startpos,
             moves: vec![],
             current: 0,
-            revision: 0,
+            revision,
         }
     }
 }
@@ -39,6 +72,7 @@ pub struct Snapshot {
     mfen: String,
     startpos: String,
     moves: Vec<String>,
+    evaluations: Vec<Evaluation>,
     current: usize,
     revision: u64,
     legal: Vec<String>,
@@ -88,6 +122,7 @@ impl Game {
         Json(Snapshot {
             mfen: self.position.to_string(),
             startpos: self.startpos.clone(),
+            evaluations: self.evaluations.clone(),
             moves: self
                 .moves
                 .iter()
@@ -115,6 +150,8 @@ impl Game {
         self.moves.push((mv, self.position.side));
         self.position.do_move(mv, None);
         self.current += 1;
+        self.evaluations.truncate(self.current);
+        self.evaluations.push(Evaluation::new(&self.position));
         self.revision += 1;
         Ok(self.snapshot())
     }
@@ -163,13 +200,7 @@ pub async fn post_board(State(state): State<Shared>, Json(setup): Json<Setup>) -
     if position.is_attacked(position.crown_sq(!position.side), !position.side) {
         return Err((StatusCode::BAD_REQUEST, "相手の王に王手がかかっています。"));
     }
-    *game = Game {
-        position,
-        startpos,
-        revision: game.revision + 1,
-        moves: vec![],
-        current: 0,
-    };
+    *game = Game::new(startpos, position, game.revision + 1);
     Ok(game.snapshot())
 }
 
@@ -228,6 +259,7 @@ pub async fn post_bestmove(
             "考慮時間は 0.1〜100 秒で指定してください。",
         ));
     }
+    let record_search = go.mfen.is_none();
     let (mut position, revision) = {
         let game = state.lock().unwrap();
         game.check_revision(go.revision)?;
@@ -246,7 +278,14 @@ pub async fn post_bestmove(
     let info = tokio::task::spawn_blocking(move || search(&mut position, go.time))
         .await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "探索に失敗しました。"))?;
-    state.lock().unwrap().check_revision(Some(revision))?;
+    {
+        let mut game = state.lock().unwrap();
+        game.check_revision(Some(revision))?;
+        if let (true, Some(result)) = (record_search, &info) {
+            let current = game.current;
+            game.evaluations[current].search_value = Some(black_score(side, result.value));
+        }
+    }
     let mut best = Bestmove {
         mfen: "resign".into(),
         depth: 0,
@@ -292,7 +331,7 @@ mod tests {
         for _ in 0..2 {
             for mv in ["B1A3", "B8A6", "A3B1", "A6B8"] {
                 assert!(game.snapshot().repetition.is_none());
-                game.play(mv).unwrap();
+                let _ = game.play(mv).unwrap();
             }
         }
         let end = game.snapshot();
@@ -301,7 +340,7 @@ mod tests {
         assert!(game.play("B1A3").is_err());
         assert!(game.seek(7).unwrap().repetition.is_none());
         assert_eq!(game.seek(8).unwrap().repetition, end.repetition);
-        game.seek(7).unwrap();
+        let _ = game.seek(7).unwrap();
         assert!(game.play("G7G6").unwrap().repetition.is_none());
     }
 
@@ -349,6 +388,60 @@ mod tests {
         assert_eq!(game.seek(2).unwrap().mfen, second.mfen);
         assert_eq!(game.seek(1).unwrap().mfen, first.mfen);
         assert_eq!(game.position.states.len(), 2);
+    }
+
+    #[test]
+    fn evaluations_follow_positions_across_transfers_and_branches() {
+        let mut game = Game::default();
+        let start = game.snapshot();
+        assert_eq!(start.evaluations.len(), 1);
+        let transfer = game.play("D").unwrap();
+        assert_eq!(
+            transfer.evaluations[1].static_value,
+            STAGE5.evaluate(&game.position)
+        );
+        let first = game.play("B1A3").unwrap();
+        assert_eq!(
+            first.evaluations[2].static_value,
+            -STAGE5.evaluate(&game.position)
+        );
+        let line = game.play("G7G6").unwrap();
+        assert_eq!(game.seek(1).unwrap().evaluations, line.evaluations);
+        let branch = game.play("A2A3").unwrap();
+        assert_eq!(branch.evaluations.len(), 3);
+        assert_eq!(&branch.evaluations[..2], &transfer.evaluations);
+        assert_eq!(
+            branch.evaluations[2].static_value,
+            -STAGE5.evaluate(&game.position)
+        );
+    }
+
+    #[tokio::test]
+    async fn only_searches_of_the_recorded_position_update_the_graph() {
+        let state = Arc::new(Mutex::new(Game::default()));
+        let first = state.lock().unwrap().play("B1A3").unwrap();
+        let analyze = |mfen| {
+            post_bestmove(
+                State(state.clone()),
+                Json(Go {
+                    time: 0.3,
+                    revision: Some(first.revision),
+                    mfen,
+                }),
+            )
+        };
+        let _ = analyze(Some(INITIAL.into())).await.unwrap();
+        assert_eq!(state.lock().unwrap().evaluations, first.evaluations);
+        let result = analyze(None).await.unwrap();
+        let mut game = state.lock().unwrap();
+        assert!(result.depth > 0);
+        assert_eq!(game.revision, first.revision);
+        assert_eq!(
+            game.seek(0).unwrap().evaluations[1].search_value,
+            Some(-result.value)
+        );
+        let branch = game.play("A2A3").unwrap();
+        assert_eq!(branch.evaluations[1].search_value, None);
     }
 
     #[tokio::test]
@@ -409,6 +502,7 @@ mod tests {
         .await
         .unwrap();
         assert!(reset.moves.is_empty());
+        assert_eq!(reset.evaluations, Game::default().evaluations);
         assert_eq!(reset.current, 0);
         assert_eq!(reset.mfen, INITIAL);
         assert_eq!(get_game(State(state)).await.revision, reset.revision);

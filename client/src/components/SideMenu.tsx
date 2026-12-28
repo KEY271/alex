@@ -1,16 +1,14 @@
 import { useEffect, useRef } from "react";
-import { Game, Analysis } from "../utils/connect";
+import { Game } from "../utils/connect";
 import { moveName } from "../utils/game";
 
-export type Result = Analysis & { at: number; side: string };
 type Props = {
     game: Game;
     seek: (n: number) => void;
     valid: boolean;
+    playing: boolean;
     reset: () => void;
-    analyze: (play: boolean) => void;
-    result: Result | null;
-    play: (move: string) => void;
+    analyze: () => void;
 };
 
 function Record({ game, seek }: Pick<Props, "game" | "seek">) {
@@ -70,7 +68,7 @@ function Record({ game, seek }: Pick<Props, "game" | "seek">) {
                         <button
                             key={i}
                             className="grid w-full grid-cols-[2rem_3rem_auto] items-center text-left
-                                hover:bg-[darksalmon] aria-[current=step]:bg-[lightsalmon]"
+                                enabled:hover:bg-[darksalmon] aria-[current=step]:bg-[lightsalmon]"
                             ref={i === current ? active : null}
                             aria-current={i === current ? "step" : undefined}
                             onClick={() => seek(i)}>
@@ -85,41 +83,33 @@ function Record({ game, seek }: Pick<Props, "game" | "seek">) {
     );
 }
 
-export default function SideMenu({ game, seek, valid, reset, analyze, result, play }: Props) {
+export default function SideMenu({ game, seek, valid, playing, reset, analyze }: Props) {
     const canSearch = valid && game.legal.some((m) => m !== "D");
     const button =
         "h-12 w-24 border border-black bg-gray-200 p-2 enabled:hover:bg-[lightsalmon] disabled:text-gray-400";
     return (
         <aside className="flex h-full gap-2 px-2 max-[800px]:h-52 max-[800px]:px-0">
-            <div className="flex flex-col gap-2">
+            <fieldset disabled={playing} className="flex flex-col gap-2">
                 <button className={button} onClick={reset}>
                     リセット
                 </button>
-                <button
-                    className={button}
-                    aria-label="最善手を指す"
-                    title="最善手を指す"
-                    disabled={!canSearch}
-                    onClick={() => (result?.at === game.current ? play(result.mfen) : analyze(true))}>
-                    最善手
-                </button>
-                <button
-                    className={button}
-                    title="局面を進めずに解析"
-                    disabled={!canSearch}
-                    onClick={() => analyze(false)}>
+                <button className={button} title="局面を進めずに解析" disabled={!canSearch} onClick={analyze}>
                     解析する
                 </button>
                 {game.repetition ? (
-                    <span className="w-24" role="status">{game.repetition}</span>
+                    <span className="w-24" role="status">
+                        {game.repetition}
+                    </span>
                 ) : (
                     <>
                         {game.check && <span>王手</span>}
                         {!game.legal.length && <span>合法手なし</span>}
                     </>
                 )}
-            </div>
-            <Record game={game} seek={seek} />
+            </fieldset>
+            <fieldset disabled={playing} className="flex min-h-0">
+                <Record game={game} seek={seek} />
+            </fieldset>
         </aside>
     );
 }

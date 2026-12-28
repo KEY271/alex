@@ -1,13 +1,28 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useDispatch } from "react-redux";
+import EvaluationGraph from "./components/EvaluationGraph";
 import Board from "./components/board";
-import SideMenu, { Result } from "./components/SideMenu";
+import SideMenu from "./components/SideMenu";
 import { Allotment } from "allotment";
 import "allotment/dist/style.css";
-import { Position, sideName, moveName } from "./utils/game";
+import { Position, Side, sideName, moveName } from "./utils/game";
 import { Analysis, Conflict, Game, request } from "./utils/connect";
-import { received } from "./utils/slices/position";
+import { received, searched } from "./utils/slices/position";
 import { useSelector } from "./utils/store";
+
+type Result = Analysis & { at: number; side: string };
+
+function PlayerSelect({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {
+    return (
+        <label>
+            {label}{" "}
+            <select className="border border-slate-400 p-1" value={value} onChange={(e) => onChange(e.target.value)}>
+                <option>人</option>
+                <option>Alex</option>
+            </select>
+        </label>
+    );
+}
 
 function App() {
     const game = useSelector((state) => state.position);
@@ -19,6 +34,17 @@ function App() {
     const [remaining, setRemaining] = useState<number | null>(null);
     const [result, setResult] = useState<Result | null>(null);
 
+    const [black, setBlack] = useState("人");
+    const [white, setWhite] = useState("Alex");
+    const [playing, setPlaying] = useState(false);
+    const search = useRef<AbortController | null>(null);
+    const mfen = game?.mfen;
+    const position = useMemo(() => (mfen ? new Position(mfen) : null), [mfen]);
+    const side = position?.side ?? Side.None;
+    const player = side === Side.Black ? black : white;
+    const automatic = playing && player === "Alex";
+    const valid = Number(seconds) >= 0.1 && Number(seconds) <= 100;
+
     const run = useCallback(
         async (task: () => Promise<void>) => {
             if (locked.current) return;
@@ -28,6 +54,8 @@ function App() {
             try {
                 await task();
             } catch (e) {
+                setPlaying(false);
+                if (e instanceof DOMException && e.name === "AbortError") return;
                 setError(e instanceof Error && !(e instanceof TypeError) ? e.message : "サーバーに接続できません。");
                 if (e instanceof Conflict) {
                     setResult(null);
@@ -68,26 +96,33 @@ function App() {
     );
     const seek = useCallback(
         (n: number) => {
-            if (game && n >= 0 && n <= game.moves.length && n !== game.current)
+            if (!playing && game && n >= 0 && n <= game.moves.length && n !== game.current)
                 void run(() => change("current", { current: n }));
         },
-        [game, change, run]
+        [game, change, run, playing]
     );
-    async function commitMove(move: string, analysis: Result | null) {
-        if (!game) return;
-        if (game.current < game.moves.length) {
-            if (game.moves[game.current] === move) return change("current", { current: game.current + 1 }, analysis);
-            if (!window.confirm(game.current + 1 + " 手目以降の棋譜を削除して指し直しますか？")) return;
-        }
-        await change("move", { mfen: move }, analysis);
-    }
-    const play = (move: string, analysis: Result | null = null) => run(() => commitMove(move, analysis));
+    const commitMove = useCallback(
+        async (move: string, analysis: Result | null) => {
+            if (!game) return;
+            if (game.current < game.moves.length) {
+                if (game.moves[game.current] === move)
+                    return change("current", { current: game.current + 1 }, analysis);
+                if (!window.confirm(game.current + 1 + " 手目以降の棋譜を削除して指し直しますか？")) {
+                    setPlaying(false);
+                    return;
+                }
+            }
+            await change("move", { mfen: move }, analysis);
+        },
+        [game, change]
+    );
 
     useEffect(() => {
-        if (!game) return;
+        if (!game || playing) return;
         const handle = (e: KeyboardEvent) => {
             if (
                 e.target instanceof HTMLInputElement ||
+                e.target instanceof HTMLSelectElement ||
                 document.querySelector("dialog[open]") ||
                 e.metaKey ||
                 e.altKey ||
@@ -107,58 +142,76 @@ function App() {
         };
         window.addEventListener("keydown", handle);
         return () => window.removeEventListener("keydown", handle);
-    }, [game, seek]);
-    if (!game)
+    }, [game, seek, playing]);
+    const turn = sideName(side);
+    const analyze = useCallback(
+        (auto: boolean) =>
+            run(async () => {
+                if (!game) return;
+                const controller = new AbortController();
+                search.current = controller;
+                const time = Number(seconds);
+                const end = performance.now() + time * 1000;
+                setResult(null);
+                setRemaining(time);
+                const id = window.setInterval(() => setRemaining(Math.max(0, (end - performance.now()) / 1000)), 100);
+                try {
+                    const data = await request<Analysis>(
+                        "bestmove",
+                        { time, revision: game.revision },
+                        controller.signal
+                    );
+                    if (controller.signal.aborted) return;
+                    if (data.mfen === "resign")
+                        throw new Error("最善手が得られませんでした。考慮時間を延ばしてください。");
+                    const analysis = { ...data, at: game.current, side: turn };
+                    dispatch(searched(side === Side.Black ? data.value : -data.value));
+                    setResult(analysis);
+                    if (auto) {
+                        setRemaining(null);
+                        await commitMove(data.mfen, analysis);
+                    }
+                } finally {
+                    search.current = null;
+                    clearInterval(id);
+                    setRemaining(null);
+                }
+            }),
+        [run, game, seconds, turn, side, dispatch, commitMove]
+    );
+
+    useEffect(() => {
+        if (!playing || busy || !game) return;
+        if (!game.legal.length) setPlaying(false);
+        else if (automatic) {
+            if (game.legal.length === 1 && game.legal[0] === "D") void run(() => commitMove("D", null));
+            else void analyze(true);
+        }
+    }, [playing, busy, game, automatic, run, commitMove, analyze]);
+
+    if (!game || !position)
         return (
             <main className="loading">
                 {error || "局面を取得中…"}
                 {error && <button onClick={refresh}>再接続</button>}
             </main>
         );
-    const position = new Position(game.mfen);
-    const turn = sideName(position.side);
-    const analyze = (auto: boolean) =>
-        run(async () => {
-            const time = Number(seconds);
-            const end = performance.now() + time * 1000;
-            setResult(null);
-            setRemaining(time);
-            const id = window.setInterval(() => setRemaining(Math.max(0, (end - performance.now()) / 1000)), 100);
-            try {
-                const data = await request<Analysis>("bestmove", { time, revision: game.revision });
-                if (data.mfen === "resign") throw new Error("最善手が得られませんでした。考慮時間を延ばしてください。");
-                const analysis = { ...data, at: game.current, side: turn };
-                setResult(analysis);
-                if (auto) await commitMove(data.mfen, analysis);
-            } finally {
-                clearInterval(id);
-                setRemaining(null);
-            }
-        });
-
     const reset = () => {
         if (window.confirm("棋譜を消去して初期局面に戻しますか？")) void run(() => change("board", {}));
     };
 
-    const valid = Number(seconds) >= 0.1 && Number(seconds) <= 100;
+    const outcome =
+        game.repetition ?? (!game.legal.length ? (game.check ? "詰み" : "合法手なし") + "・" + turn + "の負け" : "");
     return (
-        <fieldset disabled={busy} aria-busy={busy} className="h-full min-w-0">
-            <Allotment vertical defaultSizes={[3, 1]}>
-                <div className="flex h-full gap-y-2 overflow-auto p-2 max-[800px]:flex-col">
-                    <Board key={game.revision} game={game} position={position} play={play} />
-                    <SideMenu
-                        game={game}
-                        seek={seek}
-                        valid={valid}
-                        reset={reset}
-                        analyze={analyze}
-                        result={result}
-                        play={(move) => play(move, result)}
-                    />
-                </div>
-                <div className="flex h-full gap-2 overflow-auto bg-white p-2">
-                    <div className="flex shrink-0 flex-col">
-                        <label htmlFor="time">考慮時間(秒)</label>
+        <main className="flex h-full flex-col">
+            <header
+                className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-slate-300 bg-white px-3 py-2
+                    text-sm">
+                <fieldset disabled={playing || busy} className="flex min-w-0 flex-wrap items-center gap-3">
+                    <PlayerSelect label="先手" value={black} onChange={setBlack} />
+                    <PlayerSelect label="後手" value={white} onChange={setWhite} />
+                    <label htmlFor="time">
+                        考慮時間{" "}
                         <input
                             id="time"
                             className="w-16 border text-right"
@@ -172,50 +225,98 @@ function App() {
                                 setResult(null);
                             }}
                         />
-                        {remaining !== null && <div>残り {remaining.toFixed(1)} 秒</div>}
+                        秒
+                    </label>
+                </fieldset>
+                <button
+                    className="rounded bg-blue-800 px-3 py-1.5 text-white enabled:hover:bg-blue-900
+                        disabled:bg-slate-400"
+                    disabled={playing ? busy && remaining === null : busy || !valid || !!outcome}
+                    onClick={() => {
+                        if (playing) search.current?.abort();
+                        setError("");
+                        setResult(null);
+                        setPlaying(!playing);
+                    }}>
+                    {playing ? "対局中断" : "対局開始"}
+                </button>
+                <span role="status" className="tabular-nums">
+                    {outcome || (playing ? turn + "番（" + player + "）" : "検討モード")}
+                    {remaining !== null && " 探索中… 残り " + remaining.toFixed(1) + " 秒"}
+                </span>
+                {!valid && <span role="alert">考慮時間は 0.1〜100 秒で指定してください。</span>}
+            </header>
+            <fieldset disabled={busy} aria-busy={busy} className="min-h-0 min-w-0 flex-1">
+                <Allotment vertical defaultSizes={[3, 1]}>
+                    <div className="flex h-full gap-y-2 overflow-auto p-2 max-[800px]:flex-col">
+                        <Board
+                            disabled={automatic || !!outcome}
+                            key={game.revision + "-" + playing}
+                            game={game}
+                            position={position}
+                            play={(move) => run(() => commitMove(move, null))}
+                            flipped={playing && black === "Alex" && white === "人"}
+                        />
+                        <SideMenu
+                            playing={playing}
+                            game={game}
+                            seek={seek}
+                            valid={valid}
+                            reset={reset}
+                            analyze={() => analyze(false)}
+                        />
                     </div>
-                    <div className="h-full min-w-0 grow">
-                        <div className="h-full w-full overflow-y-scroll border border-black" aria-live="polite">
-                            {error && (
-                                <div role="alert">
-                                    {error}{" "}
-                                    <button className="border border-black bg-gray-200 px-2" onClick={refresh}>
-                                        再取得
-                                    </button>
-                                </div>
-                            )}
-                            {!valid && <div role="alert">考慮時間は 0.1〜100 秒で指定してください。</div>}
-                            {remaining !== null
-                                ? "探索中…"
-                                : result && (
-                                      <>
-                                          <div>
-                                              {result.at ? result.at + " 手目の局面" : "開始局面"} ・ {result.side}視点
-                                          </div>
-                                          <div
-                                              className="flex flex-wrap gap-x-4 bg-slate-50 px-2 py-1 text-sm
-                                                tabular-nums">
-                                              <span>評価値 {result.value}</span>
-                                              <span title="完了した深さ / 静止探索を含むその反復の最大手数">
-                                                  深さ {result.depth} / {result.seldepth}
-                                              </span>
-                                              <span>探索時間 {(result.elapsed_ms / 1000).toFixed(2)} 秒</span>
-                                              <span>探索局面数 {result.nodes.toLocaleString("ja-JP")}</span>
-                                              <span title="1秒あたりの探索局面数">
-                                                  NPS {result.nps.toLocaleString("ja-JP")}
-                                              </span>
-                                              <span>ハッシュ使用率 {(result.hashfull / 10).toFixed(1)}%</span>
-                                          </div>
-                                          <div className="pv">
-                                              {[result.mfen, ...result.pv].map(moveName).join(" ")}
-                                          </div>
-                                      </>
-                                  )}
+                    <div
+                        className="grid h-full grid-cols-2 gap-3 overflow-auto bg-white p-2 max-[800px]:grid-cols-1
+                            max-[800px]:grid-rows-[9rem_auto]">
+                        <EvaluationGraph game={game} seek={seek} disabled={playing || busy} />
+                        <div className="min-h-24 min-w-0 overflow-auto">
+                            <div
+                                className="h-full w-full overflow-y-auto border border-slate-300 p-1"
+                                aria-live="polite">
+                                {error && (
+                                    <div role="alert">
+                                        {error}{" "}
+                                        <button className="border border-black bg-gray-200 px-2" onClick={refresh}>
+                                            再取得
+                                        </button>
+                                    </div>
+                                )}
+
+                                {remaining !== null && "探索中…"}
+                                {!result &&
+                                    !error &&
+                                    remaining === null &&
+                                    (playing
+                                        ? turn + "の手を待っています。"
+                                        : "「解析する」で現在の局面の評価値と読み筋を表示します。")}
+                                {result && (
+                                    <>
+                                        <div>
+                                            {result.at ? result.at + " 手目の局面" : "開始局面"} ・ {result.side}視点
+                                        </div>
+                                        <div
+                                            className="flex flex-wrap gap-x-4 bg-slate-50 px-2 py-1 text-sm tabular-nums">
+                                            <span>評価値 {result.value}</span>
+                                            <span title="完了した深さ / 静止探索を含むその反復の最大手数">
+                                                深さ {result.depth} / {result.seldepth}
+                                            </span>
+                                            <span>探索時間 {(result.elapsed_ms / 1000).toFixed(2)} 秒</span>
+                                            <span>探索局面数 {result.nodes.toLocaleString("ja-JP")}</span>
+                                            <span title="1秒あたりの探索局面数">
+                                                NPS {result.nps.toLocaleString("ja-JP")}
+                                            </span>
+                                            <span>ハッシュ使用率 {(result.hashfull / 10).toFixed(1)}%</span>
+                                        </div>
+                                        <div className="pv">{[result.mfen, ...result.pv].map(moveName).join(" ")}</div>
+                                    </>
+                                )}
+                            </div>
                         </div>
                     </div>
-                </div>
-            </Allotment>
-        </fieldset>
+                </Allotment>
+            </fieldset>
+        </main>
     );
 }
 export default App;
