@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use super::{
-    eval::{Evaluator, DEFAULT, STAGE3},
+    eval::{Evaluator, STAGE5},
     movegen::{GenType, MoveList},
     movepick::{MoveOrdering, MovePicker},
     position::{Position, Repetition},
@@ -73,7 +73,7 @@ impl SearchContext<'_> {
         Self {
             ordering: MoveOrdering::new(),
             table: Table::new(),
-            timer: TimeKeeper::new(duration, &STAGE3),
+            timer: TimeKeeper::new(duration, &STAGE5),
         }
     }
 }
@@ -133,7 +133,12 @@ fn training_context(nodes: u64, evaluator: &Evaluator) -> SearchContext<'_> {
 
 /// Return the top k moves at a common, completed depth. A fail-low below
 /// the current kth score is sufficient to discard a move, never to sample it.
-pub fn search_candidates(position: &mut Position, nodes: u64, k: usize) -> Vec<(Move, Value)> {
+pub fn search_candidates(
+    position: &mut Position,
+    nodes: u64,
+    k: usize,
+    evaluator: &Evaluator,
+) -> Vec<(Move, Value)> {
     if position.repetition().is_some() {
         return Vec::new();
     }
@@ -143,7 +148,7 @@ pub fn search_candidates(position: &mut Position, nodes: u64, k: usize) -> Vec<(
     if k == 0 {
         return Vec::new();
     }
-    let mut context = training_context(nodes, &DEFAULT);
+    let mut context = training_context(nodes, evaluator);
     let mut completed = Vec::new();
     for depth in 1..=MAX_MOVE {
         let node = Node {
@@ -241,12 +246,12 @@ fn run<'a>(
 const MAX_MOVE: usize = 64;
 
 /// Exclude checks, unresolved tactics and positions with expensive capture trees.
-pub fn quiet_for_training(position: &mut Position) -> bool {
+pub fn quiet_for_training(position: &mut Position, evaluator: &Evaluator) -> bool {
     if position.checkers() != 0 || position.repetition().is_some() {
         return false;
     }
-    let alpha = DEFAULT.evaluate(position) + 30;
-    let mut timer = TimeKeeper::new(Duration::MAX, &DEFAULT);
+    let alpha = evaluator.evaluate(position) + 30;
+    let mut timer = TimeKeeper::new(Duration::MAX, evaluator);
     timer.limit = 5000;
     qsearch(position, alpha, alpha + 1, 0, 0, &mut timer).is_some_and(|v| v <= alpha)
 }
@@ -547,7 +552,7 @@ fn qsearch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eval::eval;
+    use crate::eval::{eval, DEFAULT, STAGE3};
 
     const START: &str = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0";
 
@@ -578,7 +583,7 @@ mod tests {
         play(&mut p, &QUIET[1..]);
         assert_eq!(p.repetition(), Some(Repetition::Draw));
         assert!(search_nodes(&mut p, 500, &DEFAULT).is_none());
-        assert!(search_candidates(&mut p, 500, 1).is_empty());
+        assert!(search_candidates(&mut p, 500, 1, &DEFAULT).is_empty());
     }
 
     #[test]
@@ -637,13 +642,13 @@ mod tests {
     }
 
     #[test]
-    fn timed_search_uses_stage3_and_training_keeps_the_classical_baseline() {
+    fn timed_search_uses_stage5_and_preserves_the_classical_baseline() {
         let position: Position = START.parse().unwrap();
         let mut context = SearchContext::new(Duration::MAX);
-        assert!(std::ptr::eq(context.timer.evaluator, &*STAGE3));
+        assert!(std::ptr::eq(context.timer.evaluator, &*STAGE5));
         assert_eq!(
             context.timer.evaluate(&position),
-            STAGE3.evaluate(&position)
+            STAGE5.evaluate(&position)
         );
         assert!(context.timer.accumulator.is_some());
         assert!(matches!(*DEFAULT, Evaluator::Classical(_)));
@@ -651,11 +656,17 @@ mod tests {
 
     #[test]
     fn candidates_match_the_top_four_full_window_scores() {
+        for evaluator in [&*DEFAULT, &*STAGE3] {
+            check_candidates(evaluator);
+        }
+    }
+
+    fn check_candidates(evaluator: &Evaluator) {
         let mut p: Position = START.parse().unwrap();
         let mut moves = MoveList::new();
         moves.generate(&p, GenType::Legal);
         let mut expected = Vec::new();
-        let mut timer = TimeKeeper::new(Duration::MAX, &DEFAULT);
+        let mut timer = TimeKeeper::new(Duration::MAX, evaluator);
         for m in moves.slice(0) {
             p.do_move(m.mv, None);
             let value = -qsearch(&mut p, -VALUE_INF, VALUE_INF, 0, 1, &mut timer).unwrap();
@@ -663,9 +674,12 @@ mod tests {
             expected.push((m.mv, value));
         }
         expected.sort_by_key(|&(_, value)| -value);
-        assert_eq!(search_candidates(&mut p, timer.nodes, 4), expected[..4]);
+        assert_eq!(
+            search_candidates(&mut p, timer.nodes, 4, evaluator),
+            expected[..4]
+        );
         assert_eq!(p.to_string(), START);
-        assert!(search_candidates(&mut p, 1, 4).is_empty());
+        assert!(search_candidates(&mut p, 1, 4, evaluator).is_empty());
         assert_eq!(p.to_string(), START);
     }
 
@@ -691,7 +705,7 @@ mod tests {
         let mut position: Position = START.parse().unwrap();
         let mut moves = MoveList::new();
         moves.generate(&position, GenType::Legal);
-        let mut timer = TimeKeeper::new(Duration::MAX, &STAGE3);
+        let mut timer = TimeKeeper::new(Duration::MAX, &STAGE5);
         let mut expected = None;
         let mut best = -VALUE_INF;
         for candidate in moves.slice(0) {

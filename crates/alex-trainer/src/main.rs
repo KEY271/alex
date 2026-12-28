@@ -1,7 +1,7 @@
 mod dataset;
 
 use alex::{
-    eval::{Evaluator, DEFAULT},
+    eval::{Evaluator, DEFAULT, STAGE3},
     movegen::{GenType, MoveList},
     nnue::Network,
     position::{Position, Repetition},
@@ -18,7 +18,7 @@ use std::{env, error::Error, fs, thread};
 
 const START: &str = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0";
 const OPENING: usize = 8;
-const LIMIT: usize = 300;
+const LIMIT: usize = 1000;
 
 fn extract(path: &str, model: &Evaluator) -> Result<(), Box<dyn Error>> {
     use alex::{
@@ -44,7 +44,7 @@ fn extract(path: &str, model: &Evaluator) -> Result<(), Box<dyn Error>> {
             }
             if ply >= game["opening"].as_u64().ok_or("missing opening")? as usize
                 && seen.insert(p.zobrist_key())
-                && quiet_for_training(&mut p)
+                && quiet_for_training(&mut p, &DEFAULT)
             {
                 let sign = if p.side == Side::Black { 1 } else { -1 };
                 rows.push(json!([
@@ -112,7 +112,7 @@ fn play(seed: u64, nodes: u64, black: &Evaluator, white: &Evaluator, diversify: 
         let selected = if ply < opening {
             Some(list.at(rng.gen_range(0..list.size)).mv)
         } else if diversify && (ply < 16 || (ply < 40 && rng.gen_bool(0.1))) {
-            let top = search_candidates(&mut p, nodes, if ply < 16 { 4 } else { 3 });
+            let top = search_candidates(&mut p, nodes, if ply < 16 { 4 } else { 3 }, model);
             let mv = sample(&top, &mut rng);
             if mv.is_some() {
                 sampled.push(ply);
@@ -234,7 +234,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                                 println!("{game}");
                             }
                         } else {
-                            println!("{}", play(seed, nodes, &DEFAULT, &DEFAULT, diversify));
+                            let player = if diversify { &STAGE3 } else { &DEFAULT };
+                            println!("{}", play(seed, nodes, player, player, diversify));
                         }
                     }
                 })

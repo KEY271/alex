@@ -101,17 +101,29 @@ def evaluate(net, x, ids):
     return torch.cat([net(x[idx]) for idx in ids.split(BATCH)])
 
 
-def train(args):
+def write_reference(path, net, x, val, temperature):
+    ids = val[::max(1, len(val) // 256)][:256]
+    with path.open("w") as out:
+        for pair, value in zip(x[ids].tolist(), (evaluate(net, x, ids) * temperature).tolist()):
+            inputs = [[i for i in view if i != INPUTS] for view in pair]
+            print(json.dumps([*inputs, value]), file=out)
+
+
+def train(args, dataset=None):
+    if args.checkpoint_dir:
+        args.checkpoint_dir.mkdir(parents=True, exist_ok=False)
     torch.manual_seed(args.seed)
     torch.set_num_threads(args.threads)
     device = torch.device(args.device)
-    x, stats = load(args.dataset)
+    x, stats = load(args.dataset) if dataset is None else dataset
+    # Split on the host before transferring the data to the accelerator.
+    valid, limit = stats[0], stats[5]
+    train = torch.where(valid == 0)[0].to(device)
+    val = torch.where(valid == 1)[0].to(device)
+    test_result = torch.where((valid == 1) & (limit == 0))[0].to(device)
     x = x.to(device)
-    valid, result, score, _, static, limit = stats.to(device)
+    _, result, score, _, static, limit = stats.to(device)
     print(f"Device {device}, batch size {args.batch_size}", flush=True)
-    train = torch.where(valid == 0)[0]
-    val = torch.where(valid == 1)[0]
-    test_result = torch.where((valid == 1) & (limit == 0))[0]
     if not len(train) or not len(test_result):
         raise ValueError("Need training games and held-out games with known results")
     print(f"Train {len(train)}, validation {len(val)}, known validation results {len(test_result)}")
@@ -144,6 +156,11 @@ def train(args):
             raise ValueError("Non-finite validation loss")
         elapsed = time.perf_counter() - start
         print(f"epoch {epoch:2}  validation CE {ce:.7f}  {elapsed:.3f}s", flush=True)
+        if args.checkpoint_dir:
+            path = args.checkpoint_dir / f"epoch-{epoch:02}.nnue"
+            net.export(path, temperature)
+            if args.check:
+                write_reference(path.with_suffix(".ref"), net, x, val, temperature)
         if ce < best:
             best = ce
             best_epoch = epoch
@@ -160,14 +177,10 @@ def train(args):
         blended = F.binary_cross_entropy_with_logits(pred[val], y[val])
         print(f"{name}: blended CE {blended:.7f}, outcome CE {ce:.7f}, outcome MSE {mse:.7f}")
     if args.check:
-        ids = val[::max(1, len(val) // 256)][:256]
-        with args.check.open("w") as out:
-            for pair, value in zip(x[ids].tolist(), (evaluate(net, x, ids) * temperature).tolist()):
-                inputs = [[i for i in view if i != INPUTS] for view in pair]
-                print(json.dumps([*inputs, value]), file=out)
+        write_reference(args.check, net, x, val, temperature)
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path)
     parser.add_argument("output", type=Path)
@@ -182,8 +195,14 @@ if __name__ == "__main__":
     parser.add_argument("--mirror", action="store_true", help="Randomly reflect training positions")
     parser.add_argument("--feature-lr", type=float, default=0.0008)
     parser.add_argument("--check", type=Path, help="Save reference predictions for Rust")
-    args = parser.parse_args()
+    parser.add_argument("--checkpoint-dir", type=Path,
+                        help="Save each epoch and optional references in a new directory")
+    args = parser.parse_args(argv)
     if (args.batch_size < 1 or args.epochs < 1 or args.threads < 1 or not 0 <= args.mix <= 1
             or not 0 < args.temperature < math.inf or not 0 < args.feature_lr < math.inf):
         parser.error("Invalid training parameters")
-    train(args)
+    return args
+
+
+if __name__ == "__main__":
+    train(parse_args())

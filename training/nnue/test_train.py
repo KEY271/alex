@@ -1,14 +1,59 @@
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 import torch
 
+from subsample import subsample
 from train import INPUTS, Network, load, mirror_files
 
 
 class TrainingTests(unittest.TestCase):
+    def test_subsample_preserves_split_and_ignores_input_order(self):
+        games = [json.dumps(dict(seed=i, rows=list(range(8)))) + "\n" for i in (1, 5, 6)]
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "rows"
+            first = Path(tmp) / "first"
+            second = Path(tmp) / "second"
+            source.write_text("".join(games))
+            subsample(source, first, 9, 3, 42)
+            source.write_text("".join(reversed(games)))
+            subsample(source, second, 9, 3, 42)
+            self.assertEqual(first.read_bytes(), second.read_bytes())
+            rows = {g["seed"]: g["rows"] for g in map(json.loads, first.read_text().splitlines())}
+            self.assertEqual(len(rows[1]) + len(rows[6]), 9)
+            self.assertEqual(len(rows[5]), 3)
+            for values in rows.values():
+                self.assertEqual(values, sorted(set(values)))
+            with self.assertRaises(ValueError):
+                subsample(source, Path(tmp) / "too_many", 17, 3, 42)
+
+    def test_epoch_exports_include_the_selected_model_and_references(self):
+        row = [True, 100, 2, 20, [10], [5]]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "data.jsonl"
+            data.write_text("".join(
+                json.dumps(dict(score=1, reason="no_moves", seed=i, rows=[row])) + "\n"
+                for i in (1, 5)
+            ))
+            checkpoints = root / "checkpoints"
+            output = root / "best.nnue"
+            reference = root / "best.ref"
+            result = subprocess.run([
+                sys.executable, str(Path(__file__).with_name("train.py")), str(data), str(output),
+                "--epochs", "2", "--checkpoint-dir", str(checkpoints), "--check", str(reference),
+            ], check=True, stdout=subprocess.PIPE, text=True)
+            self.assertEqual(sorted(p.name for p in checkpoints.iterdir()),
+                             ["epoch-01.nnue", "epoch-01.ref", "epoch-02.nnue", "epoch-02.ref"])
+            selected = int(result.stdout.split("Selected epoch ")[1].split(",")[0])
+            for path in (output, reference):
+                snapshot = checkpoints / f"epoch-{selected:02}{path.suffix}"
+                self.assertEqual(path.read_bytes(), snapshot.read_bytes())
+
     def test_mirror_squares_and_crowns(self):
         x = torch.tensor([0, 1279, 1280, 1343, 1344, 1471, 1472, 1477, INPUTS])
         expected = [7, 1272, 1280, 1343, 1351, 1464, 1472, 1477, INPUTS]

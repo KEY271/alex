@@ -1,7 +1,7 @@
 //! Replay the saved games and label quiet positions with a larger search.
 use super::{legal, START};
 use alex::{
-    eval::DEFAULT,
+    eval::STAGE3,
     nnue::features,
     position::Position,
     search::{quiet_for_training, search_nodes},
@@ -35,8 +35,8 @@ fn label(game: Value, nodes: u64) -> Result<Value> {
         if !legal(&p).slice(0).iter().any(|m| m.mv == mv) {
             return Err(format!("Illegal move {m} at {p}").into());
         }
-        if ply >= opening && seen.insert(p.zobrist_key()) && quiet_for_training(&mut p) {
-            match search_nodes(&mut p, nodes, &DEFAULT) {
+        if ply >= opening && seen.insert(p.zobrist_key()) && quiet_for_training(&mut p, &STAGE3) {
+            match search_nodes(&mut p, nodes, &STAGE3) {
                 None => incomplete += 1,
                 Some(info) if info.value.abs() >= VALUE_WIN => mates += 1,
                 Some(info) => {
@@ -50,7 +50,7 @@ fn label(game: Value, nodes: u64) -> Result<Value> {
                         p.side == Side::Black,
                         info.value,
                         info.depth,
-                        DEFAULT.evaluate(&p),
+                        STAGE3.evaluate(&p),
                         us,
                         them
                     ]));

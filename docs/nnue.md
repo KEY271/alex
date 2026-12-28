@@ -1,6 +1,146 @@
 # NNUE experiments
 
-The trainer supports three experimental networks, [stage 1](../training/nnue/stage1.nnue), [stage 2](../training/nnue/stage2.nnue) and [stage 3](../training/nnue/stage3.nnue). The CLI and GUI use the embedded Stage 3 network for timed search. Self-play generation, teacher labeling and the default arena opponent retain the classical evaluation. Loading a network in Rust only requires the engine crate.
+The CLI and GUI use the embedded [Stage 5 network](../training/nnue/stage5.nnue) for timed search. The trainer uses [Stage 3](../training/nnue/stage3.nnue) for `generate` and `label`. The original pilot's `selfplay` command and the default arena opponent use classical evaluation. Loading a network in Rust only requires the engine crate.
+
+## Stage 5 with a neural teacher and a 1,000-ply limit
+
+Stage 3 plays both sides, scores the opening candidates, filters quiet positions and supplies both the search targets and the static baseline. A game that ends on ply 1,000 by lack of legal moves or repetition keeps its actual result. Otherwise the trainer records a draw for match scoring and uses only the search target for learning.
+
+The experiment reuses the Stage 4 opening seeds, search budgets and game split. Sampling without replacement within each split keeps the position counts identical despite the longer games. All ten networks train from scratch on the same sample.
+
+~~~sh
+cargo build --release --locked -p alex-trainer
+trainer=target/release/alex-trainer
+out=target/stage5
+mkdir "$out"
+"$trainer" generate 10000 5000 130000 16 > "$out/games.jsonl"
+"$trainer" label "$out/games.jsonl" 20000 16 > "$out/rows.jsonl"
+python training/nnue/subsample.py "$out/rows.jsonl" "$out/sample.jsonl" \
+    --train 740837 --validation 186932 --seed 42
+python training/nnue/sweep.py "$out/sample.jsonl" "$out/sweep" \
+    --seeds 43 44 45 46 47 48 49 50 51 52 --device cuda
+~~~
+
+Use the [Stage 4 selection procedure](#stage-4-checkpoint-selection) with the new limit in every round. Pass `training/nnue/stage3.nnue` explicitly as the arena opponent. The earlier experiments below used historical trainer versions with a 300-ply limit and a classical teacher. Use commit `45c35d6` for the original Stage 4 generation and labeling commands.
+
+### Stage 5 data
+
+All 10,000 four-ply openings matched Stage 4 by seed. Black won 4,661 games and White won 4,364. Another 627 ended in drawn repetitions and 348 reached the limit. The trainer used 42,704 static fallbacks in 3,688,053 searched moves. The independent move generator agreed on all 3,738,053 positions, including the last position of each game.
+
+The table truncates this same set of games at earlier plies. Of the 5,430 games still in progress after 300 plies, another 4,873 ended in a win and 209 in repetition by ply 1,000.
+
+| Ply limit | Decisive games | Repetitions | Unfinished |
+|---:|---:|---:|---:|
+| 300 | 4,152 | 418 | 5,430 |
+| 500 | 7,299 | 548 | 2,153 |
+| 750 | 8,631 | 613 | 756 |
+| 1,000 | 9,025 | 627 | 348 |
+
+Labeling excluded 5,836 forced results and 3,500 incomplete searches. The pool contained 1,540,162 training positions and 379,216 validation positions. The sample had mean teacher depth 2.689. Of 740,837 training positions, 60,148 (8.1%) came from unfinished games, down from 205,837 (27.8%) in Stage 4. Of 186,932 validation positions, 174,690 had known outcomes.
+
+### Stage 5 selection
+
+All 64 GPU checkpoints passed 256 Rust reference predictions each with maximum absolute error 0.0029296875. Mean screening scores for epochs 1 through 6 were 63.7%, 57.2%, 51.2%, 31.0%, 24.5% and 15.5%. Five epoch-one models, two epoch-two models and one epoch-three model qualified for round two.
+
+[Stage 5](../training/nnue/stage5.nnue) is seed 49, epoch 1. It scored 154 wins, 11 draws and 27 losses in round two. Seed 50, epoch 1 minimized validation loss. See the [full results](stage5-sweep.csv) for scores by checkpoint. The metrics below use only the Stage 5 validation split. Losses across different datasets cannot measure the change in playing strength.
+
+| Model | Blended cross-entropy | Outcome cross-entropy | Outcome MSE |
+|---|---:|---:|---:|
+| Stage 3 static evaluation | 0.5475693 | 0.5415322 | 0.1690233 |
+| Stage 3 search | 0.5447472 | 0.5374381 | 0.1672451 |
+| Stage 5 match selection | 0.5454727 | 0.5341719 | 0.1660062 |
+| Stage 5 loss selection | 0.5447347 | 0.5322779 | 0.1652006 |
+
+### Stage 5 match results
+
+The first three matches used the same 250 held-out opening pairs starting at seed 180000. The last match used another 250 pairs starting at 190000. All games used 5,000 nodes per searched move. Intervals use the standard error of the 250 pair averages.
+
+| Candidate | Opponent | W / D / L | Score | Approximate 95% interval |
+|---|---|---:|---:|---:|
+| Stage 5 | Stage 3 | 365 / 24 / 111 | 75.4% | 71.83–78.97% |
+| [Stage 5 loss selection](../training/nnue/stage5-loss.nnue) | Stage 3 | 372 / 32 / 96 | 77.6% | 74.19–81.01% |
+| Stage 4 match selection | Stage 3 | 247 / 29 / 224 | 52.3% | 47.90–56.70% |
+| Stage 5 | Stage 4 match selection | 355 / 32 / 113 | 74.2% | 70.58–77.82% |
+
+Stage 5 gained 23.1 percentage points over the Stage 4 candidate against Stage 3 (paired 95% interval 17.62–28.58). The two Stage 5 candidates differed by −2.2 points in selection order (−6.75 to +2.35). We retained the second-round winner to keep the test independent of selection.
+
+Truncating the Stage 5 vs. Stage 3 games at 300 plies gives 153 wins, 279 draws and 68 losses (58.5%). At 1,000 plies only six games reached the limit and 18 drew by repetition. All 500 Stage 4 control games reproduced their previous moves through ply 300 or earlier termination. Their draw count fell from 251 to 29. These comparisons show how the scoring limit affects fixed models. The training experiment changed the teacher, self-play evaluator, position filter and game length together, so it cannot isolate their individual effects. Timed play remains untested.
+
+## Stage 4 after the move generation fixes
+
+[Stage 4](../training/nnue/stage4.nnue) trained from scratch on fresh self-play games. Commit `45c35d6` includes both the friendly archer pin fix and the check evasion fixes. Generation, labeling and both sides of each match used this engine. A GPU runtime error occurred before the first epoch, so training ran on the Ryzen 7 5700X CPU with six threads.
+
+Run from the repository root with a fresh output directory.
+
+```sh
+cargo build --release --locked -p alex-trainer
+trainer=target/release/alex-trainer
+out=target/stage4
+mkdir "$out"
+"$trainer" generate 10000 5000 130000 16 > "$out/games.jsonl"
+"$trainer" label "$out/games.jsonl" 20000 16 > "$out/rows.jsonl"
+python training/nnue/train.py "$out/rows.jsonl" "$out/stage4.nnue" \
+    --device cpu --threads 6 --mirror --feature-lr 0.00015 --check "$out/stage4.ref"
+"$trainer" check "$out/stage4.nnue" "$out/stage4.ref"
+"$trainer" arena 250 5000 150000 16 "$out/stage4.nnue" training/nnue/stage3.nnue > "$out/stage3.arena.jsonl"
+"$trainer" arena 250 5000 150000 16 "$out/stage4.nnue" > "$out/classical.arena.jsonl"
+python training/report.py "$out/stage3.arena.jsonl"
+python training/report.py "$out/classical.arena.jsonl"
+```
+
+Black won 4,172 games and White won 3,806. One game ended in a perpetual-check loss, 142 in drawn repetitions and 1,880 at the move limit. The trainer used static fallbacks on 34,982 of 1,940,366 searched moves. A separate coordinate-based move generator agreed with the engine on all 1,990,366 positions, including the final positions.
+
+Labeling excluded 6,041 forced results and 1,978 incomplete searches. The remaining 927,769 positions had a mean teacher depth of 2.744. Training used 740,837 positions and selected epoch 1 after six epochs. All 256 reference predictions passed the Rust check on both machines with a maximum absolute error of 0.001953125.
+
+Both networks were evaluated on the same Stage 4 validation split. Blended cross-entropy uses all 186,932 positions. The outcome metrics use the 133,519 positions with known results. Lower values are better.
+
+| Validation metric | Classical | Teacher | Stage 3 | Stage 4 |
+|---|---:|---:|---:|---:|
+| Blended cross-entropy | 0.616637 | 0.613942 | 0.613310 | 0.613026 |
+| Outcome cross-entropy | 0.588657 | 0.583555 | 0.563304 | 0.570537 |
+| Outcome MSE | 0.199578 | 0.197441 | 0.189348 | 0.191955 |
+
+Each match used the same 250 opening pairs with colors reversed and 5,000 nodes per searched move. Draws count as half a point. The intervals use the standard error across opening pairs.
+
+| Opponent | Stage 4 W / D / L | Score | Approximate 95% interval |
+|---|---:|---:|---:|
+| Stage 3 | 71 / 276 / 153 | 41.8% | 38.91–44.69% |
+| Classical | 274 / 139 / 87 | 68.7% | 65.38–72.02% |
+
+Stage 4 slightly improved the blended training objective on the validation split. Stage 3 predicted outcomes more accurately and won the direct match, so it remained the default at that stage. The comparison measures these two networks under the corrected rules. It does not isolate the effect of any single move generation fix.
+
+### Stage 4 checkpoint selection
+
+We kept the Stage 4 data, split and training settings fixed and trained ten GPU runs with seeds 43 through 52. Early stopping produced 64 checkpoints. Each passed 256 Rust reference predictions with a maximum absolute error of 0.002442 or less. The [per-checkpoint results](stage4-sweep.csv) include every round. Blank fields indicate that a model skipped that round.
+
+To repeat the training in a fresh directory, use the Stage 4 dataset above. The per-seed files such as `44.nnue` minimize validation loss within a run. The numbered directories contain every epoch.
+
+~~~sh
+python training/nnue/sweep.py target/stage4/rows.jsonl target/stage4/new-sweep \
+    --seeds 43 44 45 46 47 48 49 50 51 52 --device cuda
+~~~
+
+On WSL, ROCm intermittently reported `HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION` even with the DXG library path configured. Seeds 43–45 completed individually. After retries, seeds 46–52 completed in one process with the split indices computed on the CPU. The cause remains unresolved.
+
+Every round used Stage 3 as the opponent, 5,000 nodes per searched move and both colors for each eight-ply opening. The three rounds used 378 distinct openings in total. Rank by score within each selection round, breaking ties by lower blended validation cross-entropy and then model name.
+
+| Round | First opening seed | Pairs per model | Models | Games |
+|---|---:|---:|---:|---:|
+| Screen | 160000 | 32 | 64 | 4,096 |
+| Top eight | 170000 | 96 | 8 | 1,536 |
+| Held-out comparison | 180000 | 250 | 3 | 1,500 |
+
+All eight qualifiers came from epochs 1 and 2. Mean screening scores across the ten runs were 39.1%, 42.7%, 33.8%, 32.4%, 23.9% and 23.4% for epochs 1 through 6. Seed 44 at epoch 1 scored 51.0% in the second round. Its own validation loss reached a minimum at epoch 2, which scored 39.1% in that round.
+
+The final comparison used the second-round winner, the lowest-loss checkpoint across all runs and the original CPU model. The original model's score differs from the earlier 41.8% because the opening set changed.
+
+| Candidate | Blended validation CE | W / D / L | Score vs. Stage 3 | Approximate 95% interval |
+|---|---:|---:|---:|---:|
+| [Match winner](../training/nnue/stage4-arena.nnue), seed 44, epoch 1 | 0.6129403 | 121 / 251 / 128 | 49.3% | 46.29–52.31% |
+| Lowest loss, seed 51, epoch 1 | 0.6126183 | 66 / 279 / 155 | 41.1% | 38.22–43.98% |
+| Original Stage 4, seed 42, epoch 1 | 0.6130262 | 68 / 258 / 174 | 39.4% | 36.55–42.25% |
+
+For each opening, we averaged the two color scores and subtracted the corresponding control average. The match winner gained 8.2 percentage points over the lowest-loss checkpoint (approximate 95% interval 3.84–12.56) and 9.9 over the original (5.78–14.02). These intervals describe variation across openings for the selected models. One sweep cannot establish how often match selection will outperform loss selection. The winner's interval includes 50% against Stage 3, so Stage 3 remained the default after Stage 4.
 
 ## Stage 3 with threefold repetition
 
@@ -47,7 +187,7 @@ The direct comparison is inconclusive. Of the 284 draws against Stage 2, 271 rea
 
 ## Reproduce the first two runs
 
-The first two experiments used fourfold repetition with no penalty for perpetual check. New games use the [threefold rule](rules.md#end-of-the-game), so regenerate the pilot games for a new run under the current rules.
+The [Stage 1](../training/nnue/stage1.nnue) and [Stage 2](../training/nnue/stage2.nnue) experiments used fourfold repetition with no penalty for perpetual check. New games use the [threefold rule](rules.md#end-of-the-game), so regenerate the pilot games for a new run under the current rules.
 
 Run these commands from the repository root. Training uses CPU PyTorch and NumPy. These runs used PyTorch 2.16.0 and NumPy 2.5.3 on arm64 macOS. Use separate seeds for training and evaluation. Keep intermediate data outside version control. Cleaning the Cargo target directory removes the generated data.
 

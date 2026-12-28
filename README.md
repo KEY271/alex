@@ -10,7 +10,7 @@ Macedonian shogi is a shogi variant created by Hitoshi Iwaaki for his historical
 - [MFEN and move notation](docs/mfen.md) explains how to read and write positions and moves, with examples of special moves.
 - [Architecture](docs/architecture.md) describes the GUI, server, and engine, how they handle moves and analysis, and how to check changes.
 - [Training and matches](docs/training.md) explains how to reproduce the self-play pilot and compare evaluation weights.
-- [NNUE experiments](docs/nnue.md) covers neural evaluation, dataset generation and the three training runs.
+- [NNUE experiments](docs/nnue.md) covers neural evaluation, dataset generation and the training runs.
 
 ## License
 
@@ -18,7 +18,7 @@ Alex is distributed under the GNU General Public License version 3 (GPL v3) beca
 
 ## Running the GUI
 
-The GUI and CLI use the embedded Stage 3 NNUE for timed search. Inference runs on the CPU and requires no external model files.
+The GUI and CLI use the embedded Stage 5 NNUE for timed search. Inference runs on the CPU and requires no external model files.
 
 Install stable Rust, Node.js with npm, and just. Run these commands from the repository root.
 
