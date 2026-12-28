@@ -1,0 +1,112 @@
+# Alex architecture
+
+The Rust library `alex` powers both the GUI and the CLI. The server keeps the GUI's game record in memory. The CLI runs in a separate process and maintains its own position.
+
+```text
+Browser (client) -- HTTP /api/* --> alex-server --+
+                                                  +--> alex
+Standard input/output <----------> alex-cli -----+
+```
+
+| Entry point | Responsibility |
+|---|---|
+| [client/src/App.tsx](../client/src/App.tsx) | Handles user actions in React, calls the API, and stores game snapshots in Redux. |
+| [alex-server/src/main.rs](../crates/alex-server/src/main.rs) | Registers Axum routes and creates one shared game. |
+| [alex-server/src/api.rs](../crates/alex-server/src/api.rs) | Manages the position and game record, matches legal moves, navigates history, and runs analysis. |
+| [alex-cli/src/main.rs](../crates/alex-cli/src/main.rs) | Reads commands from standard input to set up positions, search, and count move sequences. |
+| [alex/src/lib.rs](../crates/alex/src/lib.rs) | Exposes board representation, legal move generation, evaluation, and search. |
+
+See the [README](../README.md#running-the-gui) for setup. In a normal build, `just build` builds the GUI and copies it to `static/`. The server started by `just run` serves both the GUI and the API at `127.0.0.1:3001`. During development, `--server-only` disables static file serving and [Vite](../client/vite.config.ts) proxies `/api` to the server.
+
+## How the GUI plays a move
+
+1. On startup, `App` calls `GET /api/game`. The server's `Game::snapshot` returns the current position, game record, legal moves, and check status. [connect.ts](../client/src/utils/connect.ts) defines the request helper and response types.
+2. The `Position` class in [game.ts](../client/src/utils/game.ts) decodes the [MFEN](mfen.md) for display. [board.tsx](../client/src/components/board.tsx) filters the server's `legal` array by the selected piece and highlights destinations. If several moves lead to the same square, the GUI offers a choice.
+3. `App.commitMove` sends the move and current `revision` to `POST /api/move`. The server checks the revision, then `Game::play` matches the string against the legal moves for the position.
+4. The server records the move together with the side that played it, applies it with `Position::do_move`, increments `current` and `revision`, and returns a new snapshot. The GUI updates Redux and renders the new position.
+
+For the GUI, `Game::legal` adds the standalone crown transfer `D` to the engine's `GenType::Legal` list when allowed. The engine itself generates transfers combined with moves to evade check. See the [rules](rules.md) for the distinction.
+
+## Game record and current position
+
+All requests share one `Game` through `Arc<Mutex<Game>>`. Every tab uses the same record and current position. Stopping the server discards the record.
+
+| Field | Meaning |
+|---|---|
+| `startpos` | MFEN of the starting position. |
+| `moves` | Entire record, including any continuation after the current position. Stored as `(Move, Side)` pairs and returned as strings. |
+| `current` | Number of entries applied from the beginning. Zero denotes the starting position and `moves.len()` the end of the record. |
+| `position` | Result of applying `moves[..current]` to `startpos`. Returned as `mfen`. |
+| `revision` | Version number incremented when playing a move, setting the current index, or setting up a position. |
+
+A standalone transfer takes up one entry, so the parity of the index cannot determine whose turn it is. For example, both entries in `D A2A3` belong to Black. [SideMenu.tsx](../client/src/components/SideMenu.tsx) reads the starting side from `startpos` and switches sides after every entry except a standalone transfer.
+
+### Navigating and replacing a continuation
+
+For `POST /api/current`, `Game::seek` calls `undo_move` or `do_move` until it reaches the requested index. It preserves the continuation.
+
+Suppose the record is `B1A3 G7G6` and the user goes back to the first move. Selecting `G7G6` again advances `current` to 2. Selecting `A7A6` instead prompts for confirmation before the GUI sends `POST /api/move`. The server checks legality before truncating the record at `current` and appending the new move.
+
+**The GUI checks whether the move matches the recorded continuation and asks for confirmation before replacing it.** Direct API clients should use `/api/current` to advance along an existing continuation.
+
+`POST /api/board` starts a fresh record with the supplied MFEN or the initial position if omitted. `GET /api/board` returns just the current MFEN as plain text.
+
+### Concurrent tabs
+
+The GUI sends the last known `revision` with updates and analysis requests. If it differs from the server's revision, the server returns HTTP 409. The GUI discards analysis results and fetches the latest game state. The server does not push updates to other tabs. API clients can omit `revision`, which skips the conflict check when the request arrives.
+
+## Position analysis
+
+The Analyze button sends the time limit (0.1–100 seconds) and revision to `POST /api/bestmove`.
+
+1. Under the game lock, the server clones the current position and records the revision. If the request supplies an explicit `mfen`, the server parses that position instead.
+2. The server releases the lock and runs `search` with `spawn_blocking`. Search makes and unmakes moves only on the analysis position.
+3. After the search, the server checks the revision again. If the record or current index changed, it returns HTTP 409.
+4. The response includes the best move in `mfen`, the subsequent principal variation in `pv`, the score from the perspective of the side to move in `value`, and the search depth in `depth`. The GUI prepends the best move to the variation for display.
+
+Play best move reuses the current analysis or runs a new search, then follows the usual move submission path. If the root position has no legal moves or the first search iteration fails to finish in time, `search` returns `None`. The API result `resign` alone therefore cannot establish checkmate.
+
+## Engine modules
+
+| File | Responsibility |
+|---|---|
+| [types.rs](../crates/alex/src/types.rs) | Types and bit encodings for squares, sides, pieces, hands, and moves. Formats moves as strings. |
+| [bitboard.rs](../crates/alex/src/bitboard.rs) | Precomputed movement and line tables. Accounts for blockers when calculating arrow paths and two-square heavy infantry advances. |
+| [position.rs](../crates/alex/src/position.rs) | Reads and writes positions, makes and unmakes moves, locates crowned pieces, and detects attacks and checks. |
+| [movegen.rs](../crates/alex/src/movegen.rs) | Generates candidates by move type, handles check evasions, and filters for legality. |
+| [movepick.rs](../crates/alex/src/movepick.rs) | Orders moves for search. Normally prioritizes high-value captures and generates evasions when in check. |
+| [eval.rs](../crates/alex/src/eval.rs) | Evaluates material on the board and in hand, crown locations, square control, and crown transfer counts. |
+| [search.rs](../crates/alex/src/search.rs) | Runs iterative deepening with alpha-beta search. At the depth limit, quiescence search examines captures or check evasions. |
+| [perft.rs](../crates/alex/src/perft.rs) | Recursively makes and unmakes legal moves to count sequences reaching a given depth. |
+
+### Keeping position data consistent
+
+`Position::new()` creates an empty board. To obtain a playable position, call `parse::<Position>()` on an MFEN string such as the initial position. The engine maintains several representations for different lookups.
+
+- `grid` maps squares to pieces. The 64-bit bitboards in `boards` and `sides` represent occupied squares by piece type and side. A1 is bit 0 and H8 is bit 63.
+- `piece_list` and `piece_count` track locations and counts by side and type. The `index` array maps a square back to its entry in the piece list.
+- `effects` counts attacks from ordinary movement. Archer shots and two-square heavy infantry advances depend on blockers, so the engine calculates them separately as needed.
+- `states` stores a stack of information including checking pieces and blockers shielding the king or prince. It starts with one entry, grows by one for each move including a standalone transfer, and shrinks by one on undo.
+
+Changing only `grid` leaves the other representations inconsistent. When changing the effects of a move, check `do_move` and `undo_move` together. Both search and history navigation depend on this pair.
+
+### Checking legality
+
+To validate arbitrary move input against the engine, match it against the moves produced by `MoveList::generate(..., GenType::Legal)` for the position. The `is_legal` method performs additional checks on generated candidates. For example, the generator itself excludes drops in enemy territory. The CLI's `position ... moves` path only calls `read_move` and `is_pseudo_legal`, so its checks are less strict than the server's.
+
+## Checking changes
+
+- **Movement and special moves.** Check attacks, candidate generation, and making and unmaking moves. The [engine test](../crates/alex/src/test.rs) plays random legal moves, checks board and attack data, and verifies that undo restores the previous position.
+- **Notation.** Check Rust parsing and formatting, the CLI's accepted characters, GUI position decoding and move selection, and the server's `notation` function.
+- **History and analysis.** The [server tests](../crates/alex-server/src/api.rs) cover replacing a continuation, standalone transfers, conflicts, preservation of the record during analysis, and special moves. The [README](../README.md#checks) lists the test and GUI check commands.
+
+To compare move generation before and after a change, run `cargo run --release --bin alex-cli` from the repository root and enter the following lines in order.
+
+```text
+position startpos moves
+perft 1
+perft 2
+perft 3
+```
+
+The current engine reports `nodes: 16`, `nodes: 256`, and `nodes: 4918` from the initial position. These counts exclude standalone crown transfers added by the GUI server. Use `perft 1 debug` to list each candidate. Press Ctrl+C to exit.

@@ -1,16 +1,22 @@
 # Alex
 
-Alex is a free Macedonian shogi engine, including a graphical user interface (GUI).
+Alex is a free Macedonian shogi engine with a graphical user interface (GUI).
 
-Macedonian shogi is a shogi variant invented by Hitoshi Iwaaki, who writes a historical manga series *Historie*, and Macedonian shogi appears in *Historie* as a game invented by a character of it.
+Macedonian shogi is a shogi variant created by Hitoshi Iwaaki for his historical manga *Historie*, in which a character invents the game.
+
+## Documentation
+
+- [Rules of Macedonian shogi](docs/rules.md) covers the starting position, piece movement, archers and arrows, check, and crown transfers.
+- [MFEN and move notation](docs/mfen.md) explains how to read and write positions and moves, with examples of special moves.
+- [Architecture](docs/architecture.md) describes the GUI, server, and engine, how they handle moves and analysis, and how to check changes.
 
 ## License
 
-Alex is free and distributed under the GNU General Public License version 3 (GPL v3) since there is source code derived from [Stockfish](https://github.com/official-stockfish/Stockfish) and [Apery](https://github.com/HiraokaTakuya/apery_rust).
+Alex is distributed under the GNU General Public License version 3 (GPL v3) because it includes code derived from [Stockfish](https://github.com/official-stockfish/Stockfish) and [Apery](https://github.com/HiraokaTakuya/apery_rust).
 
 ## Running the GUI
 
-Install Rust stable, Node.js with npm, and just. From the repository root, run
+Install stable Rust, Node.js with npm, and just. Run these commands from the repository root.
 
 ```sh
 (cd client && npm ci)
@@ -20,13 +26,16 @@ just run
 
 Open http://127.0.0.1:3001. For development, run `cargo run --release --bin alex-server -- --server-only` and `just dev` in separate terminals. Vite proxies `/api` to the Rust server.
 
-## 局面検討
+## Reviewing and analyzing a game
 
-- 駒または持ち駒を選び、強調表示されたマスを押すと着手します。射撃と移動の両方ができる場合や、弓に装填する矢の本数を選べる場合は選択肢が出ます。
-- 棋譜の行を押すとその手を指した直後の局面を表示します。左右の矢印キーで一手ずつ、Home / End で先頭・末尾に移動できます。単独の譲位は手番を変えず、棋譜には一行として記録します。
-- 途中で元と同じ手を指すと一手進みます。別の手を指すと確認後に後続の棋譜が置き換わります。
-- 「解析する」は局面を進めずに最善手、手番側から見た評価値、探索深さ、読み筋を表示します。「最善手」はその手を実行します。未解析の場合や考慮時間を変更した場合は、探索してから指します。
-- サーバーは一つの棋譜をメモリ上に保持します。ブラウザーを再読み込みすると最新の局面が復元されます。全タブで棋譜と表示位置を共有し、リセットまたはサーバーの終了で棋譜が消えます。
+The GUI is in Japanese. The three buttons beside the move list are **Reset**, **Play best move**, and **Analyze**, from top to bottom.
+
+- **Play a move.** Select a piece on the board or in hand, then click a highlighted square. If several moves are possible, choose between moving and shooting or select how many arrows to load into an archer.
+- **Review the game.** Click a move to see the position immediately after it. Use the left and right arrow keys to step through the record, or Home and End to jump to either end. A standalone crown transfer occupies one row and leaves the same player to move.
+- **Change the continuation.** Replaying the next recorded move advances one row. Playing a different move replaces the rest of the record after confirmation.
+- **Analyze a position.** Analyze shows the best move, score from the perspective of the side to move, search depth, and principal variation without changing the position. Play best move makes that move. If there is no analysis for the current position or you changed the time limit, it runs a search first.
+
+The server keeps one game record in memory. All tabs share the record and the current position. Reloading the page retrieves the latest state. Resetting the game or stopping the server clears the record.
 
 ## Checks
 
