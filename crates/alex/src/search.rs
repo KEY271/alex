@@ -21,6 +21,7 @@ pub struct SearchStats {
     pub q_futility_prunes: u64,
     pub q_see_prunes: u64,
     pub see_prunes: u64,
+    pub correction_updates: u64,
     pub beta_cutoffs: u64,
     pub first_move_cutoffs: u64,
     pub lmr_probes: u64,
@@ -111,7 +112,59 @@ impl<'a> TimeKeeper<'a> {
     }
 }
 
+// Share a bounded residual among positions with similar infantry and hands.
+// Keep it local to this search and separate from the raw evaluation cache.
+struct Corrections(Vec<Value>);
+
+impl Corrections {
+    fn new() -> Self {
+        Self(vec![0; 1 << 14])
+    }
+
+    fn index(p: &Position) -> usize {
+        let us = p.side;
+        let key = p.pieces_pt_side(PieceType::Light, us)
+            ^ p.pieces_pt_side(PieceType::Heavy, us).rotate_left(11)
+            ^ p.pieces_pt_side(PieceType::Light, !us).rotate_left(23)
+            ^ p.pieces_pt_side(PieceType::Heavy, !us).rotate_left(37)
+            ^ (p.hands[us as usize] as u64).rotate_left(19)
+            ^ (p.hands[!us as usize] as u64).rotate_left(43)
+            ^ (p.crown_sq(us) as u64).rotate_left(7)
+            ^ (p.crown_sq(!us) as u64).rotate_left(31);
+        (us as usize) << 13 | (key.wrapping_mul(0x9e3779b97f4a7c15) >> 51) as usize
+    }
+
+    fn apply(&self, p: &Position, raw: Value) -> Value {
+        (raw + self.0[Self::index(p)]).clamp(1 - VALUE_WIN, VALUE_WIN - 1)
+    }
+
+    fn learn(
+        &mut self,
+        p: &Position,
+        depth: usize,
+        score: Value,
+        estimate: Value,
+        window: Window,
+    ) -> bool {
+        // A bound is informative only if it proves the direction of error.
+        if score.abs() >= VALUE_WIN
+            || (score >= window.beta && score <= estimate)
+            || (score <= window.alpha && score >= estimate)
+        {
+            return false;
+        }
+        let residual = (i32::from(score) - i32::from(estimate)).clamp(-400, 400);
+        let slot = &mut self.0[Self::index(p)];
+        let delta = (residual * depth.min(8) as i32 / 32) as Value;
+        let next = (*slot + delta).clamp(-160, 160);
+        let changed = next != *slot;
+        *slot = next;
+        changed
+    }
+}
+
 struct SearchContext<'a> {
+    corrections: Corrections,
     null_disabled: bool,
     timer: TimeKeeper<'a>,
     ordering: MoveOrdering,
@@ -122,6 +175,7 @@ impl SearchContext<'_> {
     fn new(duration: Duration) -> Self {
         Self {
             null_disabled: false,
+            corrections: Corrections::new(),
             ordering: MoveOrdering::new(),
             table: Table::new(),
             timer: TimeKeeper::new(duration, &HYBRID),
@@ -180,6 +234,7 @@ fn training_context(nodes: u64, evaluator: &Evaluator) -> SearchContext<'_> {
             ..TimeKeeper::new(Duration::MAX, evaluator)
         },
         null_disabled: false,
+        corrections: Corrections::new(),
         ordering: MoveOrdering::new(),
         table: Table::with_slots(1 << 13),
     }
@@ -429,7 +484,9 @@ impl Node<'_> {
             || beta >= VALUE_WIN - 1
             || position.checkers() != 0
             || mobile.count_ones() < 4
-            || context.timer.evaluate(position) < beta
+            || context.timer.static_scores[self.ply]
+                .unwrap_or_else(|| context.timer.evaluate(position))
+                < beta
         {
             return Some(false);
         }
@@ -698,7 +755,13 @@ fn normal_search(
     let mut index = 0;
     let mut quiets = 0;
     let in_check = position.checkers() != 0;
-    context.timer.static_scores[ply] = (!in_check).then(|| context.timer.evaluate(position));
+    let estimate = (!in_check).then(|| {
+        context
+            .corrections
+            .apply(position, context.timer.evaluate(position))
+    });
+    context.timer.static_scores[ply] = estimate;
+    let mut best_quiet = false;
     let pv_node = beta != alpha + 1;
     let mut quiet_limit = usize::MAX;
     while let Some(mv) = picker.next_ordered(position, Some((&context.ordering, ply))) {
@@ -785,6 +848,7 @@ fn normal_search(
         if ev > bestvalue {
             bestvalue = ev;
             best_move = Some(mv);
+            best_quiet = quiet;
         }
         if ev > alpha {
             alpha = ev;
@@ -807,6 +871,23 @@ fn normal_search(
     }
 
     if let Some(mv) = best_move {
+        if best_quiet
+            && depth >= 2
+            && !position.synthetic_history()
+            && context.timer.visited != u64::MAX
+            && context.corrections.learn(
+                position,
+                depth,
+                bestvalue,
+                estimate.unwrap(),
+                Window {
+                    alpha: original_alpha,
+                    beta,
+                },
+            )
+        {
+            context.timer.stats.correction_updates += 1;
+        }
         let mut entry = Entry::new(key, history_key, depth, mv, bestvalue, original_alpha, beta);
         if !position.synthetic_history() {
             entry.visited = context.timer.visited;
@@ -1169,6 +1250,22 @@ mod tests {
             assert_eq!(lines[index].2.size, node.depth - 1);
             assert!(context.timer.seldepth >= node.depth);
         }
+    }
+
+    #[test]
+    fn correction_requires_informative_bounds_and_stays_bounded() {
+        let p: Position = START.parse().unwrap();
+        let mut history = Corrections::new();
+        let window = Window { alpha: 0, beta: 1 };
+        assert!(!history.learn(&p, 5, 10, 30, window));
+        assert!(!history.learn(&p, 5, -10, -30, window));
+        assert!(!history.learn(&p, 5, VALUE_WIN, 30, window));
+        for _ in 0..10 {
+            history.learn(&p, 8, 600, 0, window);
+        }
+        assert_eq!(history.apply(&p, 0), 160);
+        assert_eq!(history.apply(&p, VALUE_WIN - 1), VALUE_WIN - 1);
+        assert_eq!(history.apply(&p.null_position(), 0), 0);
     }
 
     #[test]
