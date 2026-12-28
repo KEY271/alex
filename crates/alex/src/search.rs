@@ -1,6 +1,7 @@
-use std::mem::MaybeUninit;
-
-use chrono::{DateTime, Local, TimeDelta};
+use std::{
+    mem::MaybeUninit,
+    time::{Duration, Instant},
+};
 
 use super::{
     eval::{eval, initialize},
@@ -11,23 +12,30 @@ use super::{
 };
 
 struct TimeKeeper {
-    start: DateTime<Local>,
-    duration: TimeDelta,
+    start: Instant,
+    duration: Duration,
+    nodes: u64,
 }
 
 impl TimeKeeper {
-    fn new(duration: f64) -> Self {
-        let start = chrono::Local::now();
-        let secs = duration.floor() as i64;
-        let nanos = ((duration - secs as f64) * 1e9) as u32;
-        let duration = TimeDelta::new(secs, nanos).unwrap();
-
-        TimeKeeper { start, duration }
+    fn new(duration: Duration) -> Self {
+        Self {
+            start: Instant::now(),
+            duration,
+            nodes: 0,
+        }
     }
 
-    fn passed(&self) -> bool {
-        let now = chrono::Local::now();
-        now - self.start > self.duration
+    fn expired(&self) -> bool {
+        self.start.elapsed() >= self.duration
+    }
+
+    fn visit_node(&mut self) -> Option<()> {
+        self.nodes += 1;
+        if self.nodes % 256 == 0 && self.expired() {
+            return None;
+        }
+        Some(())
     }
 }
 
@@ -46,16 +54,18 @@ pub fn search(position: &mut Position, time: f64) -> Option<SearchInfo> {
     }
     // One-time evaluation table construction is not part of the thinking time.
     initialize();
-    let keeper = TimeKeeper::new(time);
+    let mut keeper = TimeKeeper::new(Duration::try_from_secs_f64(time).ok()?);
     let mut depth = 1;
     let mut result = Vec::new();
     while depth <= MAX_MOVE {
-        let res = search_root(&moves, position, -VALUE_INF, VALUE_INF, depth, &keeper);
-        if keeper.passed() {
+        let Some(res) = search_root(&moves, position, -VALUE_INF, VALUE_INF, depth, &mut keeper)
+        else {
             break;
-        } else {
-            result = res;
+        };
+        if keeper.expired() {
+            break;
         }
+        result = res;
         depth += 1;
     }
     // max_by_key returns the last max value, so we need to reverse the iterator.
@@ -102,31 +112,32 @@ fn search_root(
     alpha: Value,
     beta: Value,
     depth: usize,
-    keeper: &TimeKeeper,
-) -> Vec<(Move, Value, Line)> {
+    keeper: &mut TimeKeeper,
+) -> Option<Vec<(Move, Value, Line)>> {
     let mut vec = Vec::new();
 
     let mut alpha = alpha;
 
     for i in 0..moves.size {
-        if keeper.passed() {
-            return vec;
+        if keeper.expired() {
+            return None;
         }
         let mut line = Line::new();
         let mv = moves.at(i).mv;
         position.do_move(mv, None);
-        let ev = -search_node(position, -beta, -alpha, depth - 1, keeper, &mut line);
-        vec.push((mv, ev, line));
+        let child = search_node(position, -beta, -alpha, depth - 1, keeper, &mut line);
         position.undo_move(mv);
+        let ev = -child?;
+        vec.push((mv, ev, line));
         if ev > alpha {
             alpha = ev;
         }
         if alpha >= beta {
-            return vec;
+            break;
         }
     }
 
-    vec
+    Some(vec)
 }
 
 fn search_node(
@@ -134,17 +145,15 @@ fn search_node(
     alpha: Value,
     beta: Value,
     depth: usize,
-    keeper: &TimeKeeper,
+    keeper: &mut TimeKeeper,
     pline: &mut Line,
-) -> Value {
+) -> Option<Value> {
     pline.size = 0;
-    if keeper.passed() {
-        return 0;
-    }
-
-    if depth <= 0 {
+    // Count the horizon node only once, in qsearch.
+    if depth == 0 {
         return qsearch(position, alpha, beta, 0, keeper);
     }
+    keeper.visit_node()?;
 
     let mut line = Line::new();
 
@@ -162,8 +171,9 @@ fn search_node(
             move_count += 1;
 
             position.do_move(mv, None);
-            let ev = -search_node(position, -beta, -alpha, depth - 1, keeper, &mut line);
+            let child = search_node(position, -beta, -alpha, depth - 1, keeper, &mut line);
             position.undo_move(mv);
+            let ev = -child?;
 
             if ev > bestvalue {
                 bestvalue = ev;
@@ -186,11 +196,11 @@ fn search_node(
         }
     }
 
-    if move_count == 0 {
+    Some(if move_count == 0 {
         -VALUE_WIN
     } else {
         bestvalue
-    }
+    })
 }
 
 fn qsearch(
@@ -198,16 +208,17 @@ fn qsearch(
     alpha: Value,
     beta: Value,
     ply: usize,
-    keeper: &TimeKeeper,
-) -> Value {
-    if keeper.passed() || ply >= MAX_PLY {
-        return 0;
+    keeper: &mut TimeKeeper,
+) -> Option<Value> {
+    keeper.visit_node()?;
+    if ply >= MAX_PLY {
+        return Some(0);
     }
 
     // Pruning by an evaluation.
     let stand_pat = eval(position);
     if stand_pat >= beta {
-        return stand_pat;
+        return Some(stand_pat);
     }
     let mut alpha = alpha;
     if stand_pat > alpha {
@@ -227,8 +238,9 @@ fn qsearch(
             move_count += 1;
 
             position.do_move(mv, None);
-            let ev = -qsearch(position, -beta, -alpha, ply + 1, keeper);
+            let child = qsearch(position, -beta, -alpha, ply + 1, keeper);
             position.undo_move(mv);
+            let ev = -child?;
 
             if ev > bestvalue {
                 bestvalue = ev;
@@ -244,7 +256,7 @@ fn qsearch(
         }
     }
 
-    if move_count == 0 {
+    Some(if move_count == 0 {
         if position.checkers() != 0 {
             -VALUE_WIN
         } else {
@@ -252,5 +264,42 @@ fn qsearch(
         }
     } else {
         bestvalue
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_time_every_256_nodes() {
+        let mut keeper = TimeKeeper::new(Duration::ZERO);
+        for _ in 0..2 {
+            for _ in 1..256 {
+                assert_eq!(keeper.visit_node(), Some(()));
+            }
+            assert_eq!(keeper.visit_node(), None);
+        }
+    }
+
+    #[test]
+    fn timeout_in_qsearch_restores_position() {
+        let mut position: Position = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0"
+            .parse()
+            .unwrap();
+        let original = position.clone();
+        let mut keeper = TimeKeeper::new(Duration::ZERO);
+        keeper.nodes = 254;
+        let result = search_node(
+            &mut position,
+            -VALUE_INF,
+            VALUE_INF,
+            1,
+            &mut keeper,
+            &mut Line::new(),
+        );
+        assert_eq!(result, None);
+        assert_eq!(keeper.nodes, 256);
+        assert!(position == original);
     }
 }
