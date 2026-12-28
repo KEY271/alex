@@ -20,6 +20,7 @@ pub struct SearchStats {
     pub qtt_cutoffs: u64,
     pub q_futility_prunes: u64,
     pub q_see_prunes: u64,
+    pub see_prunes: u64,
     pub beta_cutoffs: u64,
     pub first_move_cutoffs: u64,
     pub lmr_probes: u64,
@@ -725,6 +726,27 @@ fn normal_search(
             }
         }
         position.do_move(mv, None);
+        // Preserve the first legal reply and any move that could escape a
+        // proven loss. SEE uses the board after the capture (including shots).
+        if index > 0
+            && !pv_node
+            && depth <= 3
+            && ply >= 2
+            && bestvalue > -VALUE_WIN
+            && alpha > -VALUE_WIN
+            && beta < VALUE_WIN
+            && !in_check
+            && position.checkers() == 0
+            && !is_demise(mv)
+            && get_capture(mv) != PieceType::None
+            && crate::see::losing_capture(position, mv)
+            && position.search_repetition(ply + 1).is_none()
+        {
+            context.timer.visited |= crate::position::history_bit(position.table_keys().0);
+            context.timer.stats.see_prunes += 1;
+            position.undo_move(mv);
+            continue;
+        }
         let quiet = !in_check
             && position.checkers() == 0
             && get_capture(mv) == PieceType::None
@@ -1438,6 +1460,36 @@ mod tests {
         assert_eq!(timer.stats.qtt_cutoffs, 1);
         assert!(qsearch(&mut p, -VALUE_INF, VALUE_INF, 0, 0, &mut timer).unwrap() > eval(&p));
         assert_eq!(timer.stats.qtt_cutoffs, 1);
+    }
+
+    #[test]
+    fn normal_see_only_prunes_late_scout_captures() {
+        let mut p: Position = "7k/8/8/8/2l5/2l5/8/1N5K b - 0 0".parse().unwrap();
+        let first = [p.read_move("H1H2".into()).unwrap()];
+        for (pv, width, expected) in [
+            (first.as_slice(), 1, 1),
+            (&[], 1, 0),
+            (first.as_slice(), 2, 0),
+        ] {
+            let mut context = training_context(1000, &DEFAULT);
+            let node = Node {
+                depth: 1,
+                ply: 2,
+                pv,
+                cut_node: false,
+            };
+            search_node(
+                &mut p,
+                15000,
+                15000 + width,
+                node,
+                &mut context,
+                &mut Line::new(),
+            )
+            .unwrap();
+            assert_eq!(context.timer.stats.see_prunes, expected);
+            assert_eq!(p.table_keys().0, p.zobrist_key());
+        }
     }
 
     #[test]
