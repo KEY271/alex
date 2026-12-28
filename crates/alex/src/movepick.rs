@@ -10,11 +10,8 @@ enum Stage {
     CapturesInit,
     Captures,
     NonCapturesInit,
-    NonCaptures,
-    EvasionInit,
-    Evasion,
-    QuietInit,
-    Quiet,
+    TacticalInit,
+    Ordered,
 }
 
 pub struct MovePicker {
@@ -75,7 +72,7 @@ impl MovePicker {
             cur: 0,
             moves: MoveList::new(),
             stage: if position.checkers() != 0 {
-                Stage::EvasionInit
+                Stage::TacticalInit
             } else {
                 Stage::CapturesInit
             },
@@ -86,7 +83,7 @@ impl MovePicker {
         MovePicker {
             cur: 0,
             moves: MoveList::new(),
-            stage: Stage::QuietInit,
+            stage: Stage::TacticalInit,
             pv: None,
             pv_pending: false,
         }
@@ -124,37 +121,22 @@ impl MovePicker {
                     self.moves.size = 0;
                     self.moves.generate(position, GenType::NonCaptures);
                     score_noncaptures(self.moves.slice_mut(0));
-                    self.stage = Stage::NonCaptures;
+                    self.stage = Stage::Ordered;
                 }
-                Stage::NonCaptures => {
-                    if self.cur < self.moves.size {
-                        let mv = self.moves.at(self.cur).mv;
-                        self.cur += 1;
-                        return Some(mv);
-                    }
-                    break;
-                }
-                Stage::EvasionInit => {
-                    self.moves.generate(position, GenType::Evasion);
-                    self.stage = Stage::Evasion;
-                }
-                Stage::Evasion => {
-                    if self.cur < self.moves.size {
-                        let mv = self.moves.at(self.cur).mv;
-                        self.cur += 1;
-                        return Some(mv);
-                    }
-                    break;
-                }
-                Stage::QuietInit => {
-                    if position.checkers() != 0 {
-                        self.moves.generate(position, GenType::Evasion);
+                Stage::TacticalInit => {
+                    let kind = if position.checkers() != 0 {
+                        GenType::Evasion
                     } else {
-                        self.moves.generate(position, GenType::Captures);
-                    }
-                    self.stage = Stage::Quiet;
+                        GenType::Captures
+                    };
+                    self.moves.generate(position, kind);
+                    let moves = self.moves.slice_mut(0);
+                    score_captures(moves);
+                    // Keep generation order among equal victims and quiet evasions.
+                    moves.sort_by_key(|m| -m.score);
+                    self.stage = Stage::Ordered;
                 }
-                Stage::Quiet => {
+                Stage::Ordered => {
                     if self.cur < self.moves.size {
                         let mv = self.moves.at(self.cur).mv;
                         self.cur += 1;
@@ -171,6 +153,28 @@ impl MovePicker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_capture_order(position: &Position, mut picker: MovePicker) {
+        let values: Vec<_> = std::iter::from_fn(|| picker.next_move(position))
+            .map(|mv| PIECE_VALUES[get_capture(mv) as usize])
+            .collect();
+        assert!(values[0] > *values.last().unwrap());
+        assert!(values.windows(2).all(|pair| pair[0] >= pair[1]));
+    }
+
+    #[test]
+    fn quiescence_prioritizes_more_valuable_victims() {
+        let position = "7k/8/8/8/8/l1n5/8/1N5K b - 0 0".parse().unwrap();
+        assert_capture_order(&position, MovePicker::qsearch());
+    }
+
+    #[test]
+    fn captures_precede_quiet_evasions_in_both_searches() {
+        let position: Position = "7k/8/8/8/8/8/4l3/2N1K3 b - 0 0".parse().unwrap();
+        assert_ne!(position.checkers(), 0);
+        assert_capture_order(&position, MovePicker::new(&position));
+        assert_capture_order(&position, MovePicker::qsearch());
+    }
 
     #[test]
     fn previous_pv_move_is_first_and_not_repeated() {
