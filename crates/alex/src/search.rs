@@ -23,6 +23,9 @@ pub struct SearchStats {
     pub see_prunes: u64,
     pub correction_updates: u64,
     pub iir_reductions: u64,
+    pub probcut_probes: u64,
+    pub probcut_verifications: u64,
+    pub probcut_cutoffs: u64,
     pub beta_cutoffs: u64,
     pub first_move_cutoffs: u64,
     pub lmr_probes: u64,
@@ -529,6 +532,79 @@ impl Node<'_> {
         result
     }
 
+    // A tactical scout must clear a raised threshold twice. Do not publish
+    // the result as a full-depth table bound.
+    fn probcut(
+        self,
+        position: &mut Position,
+        window: Window,
+        context: &mut SearchContext,
+    ) -> Option<bool> {
+        let Window { alpha, beta } = window;
+        if self.depth < 5
+            || self.ply < 2
+            || beta != alpha + 1
+            || position.checkers() != 0
+            || alpha <= -VALUE_WIN
+            || beta >= VALUE_WIN - 300
+            || context.null_disabled
+        {
+            return Some(false);
+        }
+        let threshold = beta + 300;
+        let mut picker = MovePicker::qsearch();
+        while let Some(mv) = picker.next_move(position) {
+            if is_demise(mv) || get_capture(mv) == PieceType::None || !position.is_legal(mv) {
+                continue;
+            }
+            position.do_move(mv, None);
+            let ply = self.ply + 1;
+            context.timer.visited |= crate::position::history_bit(position.table_keys().0);
+            if position.search_repetition(ply).is_some() {
+                context.timer.visited = u64::MAX;
+                position.undo_move(mv);
+                continue;
+            }
+            context.timer.stats.probcut_probes += 1;
+            let result = qsearch(
+                position,
+                -threshold,
+                1 - threshold,
+                0,
+                ply,
+                &mut context.timer,
+            )
+            .and_then(|v| {
+                if -v < threshold {
+                    return Some(false);
+                }
+                context.timer.stats.probcut_verifications += 1;
+                context.ordering.set_previous(ply, Some(mv));
+                let child = Node {
+                    depth: self.depth - 4,
+                    ply,
+                    pv: &[],
+                    cut_node: false,
+                };
+                search_node(
+                    position,
+                    -threshold,
+                    1 - threshold,
+                    child,
+                    context,
+                    &mut Line::new(),
+                )
+                .map(|v| -v >= threshold)
+            });
+            position.undo_move(mv);
+            if result? {
+                context.timer.stats.probcut_cutoffs += 1;
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
     // Scale with depth and move number. Give special moves and wide
     // windows one extra ply each, and always leave at least one reply.
     fn reduction(self, mv: Move, index: usize, pv_node: bool, history: i32) -> usize {
@@ -798,7 +874,9 @@ fn normal_search(
                 return Some(beta);
             };
             quiet_limit = limit;
-            if node.null_cutoff(position, Window { alpha, beta }, context)? {
+            if node.null_cutoff(position, Window { alpha, beta }, context)?
+                || node.probcut(position, Window { alpha, beta }, context)?
+            {
                 return Some(beta);
             }
         }
@@ -1270,6 +1348,35 @@ mod tests {
             assert_eq!((lines[index].0, lines[index].1), (best.0, best.1));
             assert_eq!(lines[index].2.size, node.depth - 1);
             assert!(context.timer.seldepth >= node.depth);
+        }
+    }
+
+    #[test]
+    fn probcut_requires_verification_and_unwinds_both_probes() {
+        let mut p: Position = "7k/8/8/8/8/2l5/8/1N5K b - 0 0".parse().unwrap();
+        let original = p.clone();
+        let node = Node {
+            depth: 5,
+            ply: 2,
+            pv: &[],
+            cut_node: true,
+        };
+        let window = Window {
+            alpha: -10001,
+            beta: -10000,
+        };
+        for (budget, expected) in [(0, None), (1, None), (500, Some(true))] {
+            let mut context = training_context(budget, &DEFAULT);
+            assert_eq!(node.probcut(&mut p, window, &mut context), expected);
+            assert_eq!(
+                context.timer.stats.probcut_verifications,
+                u64::from(budget > 0)
+            );
+            assert_eq!(
+                context.timer.stats.probcut_cutoffs,
+                u64::from(expected == Some(true))
+            );
+            assert!(p == original);
         }
     }
 
