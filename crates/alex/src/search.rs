@@ -3,7 +3,7 @@ use std::mem::MaybeUninit;
 use chrono::{DateTime, Local, TimeDelta};
 
 use super::{
-    eval::eval,
+    eval::{eval, initialize},
     movegen::{GenType, MoveList},
     movepick::MovePicker,
     position::Position,
@@ -39,12 +39,17 @@ pub struct SearchInfo {
 }
 
 pub fn search(position: &mut Position, time: f64) -> Option<SearchInfo> {
-    let keeper = TimeKeeper::new(time);
     let mut moves = MoveList::new();
     moves.generate(position, GenType::Legal);
+    if moves.size == 0 {
+        return None;
+    }
+    // One-time evaluation table construction is not part of the thinking time.
+    initialize();
+    let keeper = TimeKeeper::new(time);
     let mut depth = 1;
     let mut result = Vec::new();
-    loop {
+    while depth <= MAX_MOVE {
         let res = search_root(&moves, position, -VALUE_INF, VALUE_INF, depth, &keeper);
         if keeper.passed() {
             break;
@@ -65,7 +70,7 @@ pub fn search(position: &mut Position, time: f64) -> Option<SearchInfo> {
         }
         Some(SearchInfo {
             mv,
-            depth,
+            depth: depth - 1,
             value,
             root_moves,
         })
@@ -132,12 +137,12 @@ fn search_node(
     keeper: &TimeKeeper,
     pline: &mut Line,
 ) -> Value {
+    pline.size = 0;
     if keeper.passed() {
         return 0;
     }
 
     if depth <= 0 {
-        pline.size = 0;
         return qsearch(position, alpha, beta, 0, keeper);
     }
 

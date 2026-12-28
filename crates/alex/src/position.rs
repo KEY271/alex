@@ -265,6 +265,8 @@ impl Position {
         if is_demise(m) {
             self.demise[self.side as usize] += 1;
             if m == MOVE_DEMISE {
+                self.states
+                    .push(StateInfo::new(self, self.calculate_checkers()));
                 return;
             }
         }
@@ -339,10 +341,12 @@ impl Position {
 
     pub fn undo_move(&mut self, m: Move) {
         if is_demise(m) {
-            self.demise[!self.side as usize] -= 1;
             if m == MOVE_DEMISE {
+                self.demise[self.side as usize] -= 1;
+                self.states.pop();
                 return;
             }
+            self.demise[!self.side as usize] -= 1;
         }
         // Change side in advance.
         self.side = !self.side;
@@ -671,6 +675,11 @@ impl FromStr for Position {
                     }
                 }
             };
+            if ix >= RANK_NB
+                || position.piece_count[piece.side() as usize][piece.pt() as usize] >= 8
+            {
+                return Err("invalid piece count.".into());
+            }
             let i = iy * RANK_NB + ix;
             let (pt, side) = piece.split();
             if pt != PieceType::None {
@@ -698,10 +707,10 @@ impl FromStr for Position {
                 i += 1;
                 if i >= hand.len() || Piece::from_char(hand[i]).is_ok() {
                     position.add_hand(p.side(), p.pt());
-                    break;
+                    continue;
                 }
                 let count = hand[i] as i32 - 48;
-                if count <= 1 {
+                if !(2..=8).contains(&count) {
                     return Err(format!("invalid char: {}.", hand[i]));
                 }
                 i += 1;
@@ -723,6 +732,11 @@ impl FromStr for Position {
             return Err(format!("invalid demise: {}", s[4]));
         }
 
+        for side in [Side::Black, Side::White] {
+            if position.demise[side as usize] > 2 || position.crown_sq(side) == Square::NONE {
+                return Err("invalid crown.".into());
+            }
+        }
         position.effects = position.calculate_effects();
 
         position

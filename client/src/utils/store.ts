@@ -1,11 +1,6 @@
 import { configureStore } from "@reduxjs/toolkit";
-import { useSelector as rawUseSelector, TypedUseSelectorHook } from "react-redux";
-import board from "./slices/board";
+import { useSelector as rawUseSelector } from "react-redux";
+import position from "./slices/position";
 
-export const store = configureStore({
-    reducer: { board }
-});
-
-export type AppDispatch = typeof store.dispatch;
-export type RootState = ReturnType<typeof store.getState>;
-export const useSelector: TypedUseSelectorHook<RootState> = rawUseSelector;
+export const store = configureStore({ reducer: { position } });
+export const useSelector = rawUseSelector.withTypes<ReturnType<typeof store.getState>>();

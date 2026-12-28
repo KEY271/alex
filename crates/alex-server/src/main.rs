@@ -1,15 +1,12 @@
-use std::{
-    env,
-    str::FromStr,
-    sync::{Arc, Mutex},
-};
-
-use alex::position::Position;
-use api::{get_board, post_bestmove, post_board, post_move};
+use api::{get_board, post_bestmove, post_board, post_current, post_move, Game};
 use axum::{
     http::{header::CONTENT_TYPE, HeaderValue},
     routing::{get, post},
     Router,
+};
+use std::{
+    env,
+    sync::{Arc, Mutex},
 };
 
 use tower_http::{cors::CorsLayer, services::ServeDir};
@@ -20,17 +17,17 @@ mod api;
 async fn main() {
     let args: Vec<String> = env::args().collect();
     let mut app = Router::new()
+        .route("/api/game", get(api::get_game))
         .route("/api/board", get(get_board))
         .route("/api/board", post(post_board))
         .route("/api/move", post(post_move))
+        .route("/api/current", post(post_current))
         .route("/api/bestmove", post(post_bestmove));
     if !args.contains(&"--server-only".to_string()) {
         let static_dir = ServeDir::new("static");
         app = app.nest_service("/", static_dir);
     }
-    let position =
-        Position::from_str("bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0").unwrap();
-    let state = Arc::new(Mutex::new(position));
+    let state = Arc::new(Mutex::new(Game::default()));
     let origins = ["http://127.0.0.1:5173".parse::<HeaderValue>().unwrap()];
     let app = app.with_state(state).layer(
         CorsLayer::new()

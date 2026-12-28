@@ -1,171 +1,86 @@
 import { useState } from "react";
-import { PieceType, Position, Side } from "../utils/game";
+import { Game } from "../utils/connect";
+import { PieceType, Position, Side, square, squares } from "../utils/game";
 import Dialog from "./Dialog";
 import Piece from "./Piece";
-import { post } from "../utils/connect";
-import { useDispatch } from "react-redux";
-import { setHistory } from "../utils/slices/board";
-import { useSelector } from "../utils/store";
 
-type BoardProps = {
+type Props = {
+    game: Game;
     position: Position;
-    setCount: React.Dispatch<React.SetStateAction<number>>;
+    play: (move: string) => void;
 };
 
-class State {
-    selected: number;
-    movables: number[];
-    side: number;
-    hand: PieceType;
+const handPieces = [
+    [PieceType.Archer0, "A", "弓"],
+    [PieceType.Arrow, "R", "矢"],
+    [PieceType.Knight, "N", "騎"],
+    [PieceType.General, "G", "将"],
+    [PieceType.Heavy, "H", "重"],
+    [PieceType.Light, "L", "歩"]
+] as const;
 
-    constructor(selected: number, movables: number[], side: number, hand: PieceType) {
-        this.selected = selected;
-        this.movables = movables;
-        this.side = side;
-        this.hand = hand;
+function option(move: string) {
+    const base = move.replace(/D$/, "");
+    let label = base.endsWith("S") ? "射撃" : "移動";
+    if (base.length === 3) {
+        const arrows = "ABC".indexOf(base[2].toUpperCase());
+        label = arrows < 0 ? "打つ" : "矢 " + arrows + " 本";
     }
+    return move.endsWith("D") ? "譲位＋" + label : label;
 }
 
-function Board(props: BoardProps) {
-    const { position, setCount } = props;
+export default function Board({ game, position, play }: Props) {
+    const [selected, select] = useState("");
+    const [choices, setChoices] = useState<string[]>([]);
+    const last = squares(game.moves[game.current - 1] ?? "");
+    const targets = new Map<string, string[]>();
+    for (const move of game.legal) {
+        if (!selected || move === "D") continue;
+        const base = move.replace(/D$/, "");
+        const drop = base.length === 3;
+        const source = drop ? base[2].toUpperCase().replace(/[BC]/, "A") : base.slice(0, 2);
+        if (source !== selected) continue;
+        const dest = drop ? base.slice(0, 2) : base.slice(2, 4);
+        targets.set(dest, [...(targets.get(dest) ?? []), move]);
+    }
 
-    const dispatch = useDispatch();
-    const history = useSelector((state) => state.board.history);
+    const board = Array.from({ length: 64 }, (_, i) => {
+        const iy = 7 - Math.floor(i / 8);
+        const j = iy * 8 + (i % 8);
+        const coord = square(j);
+        const [pt, side] = position.board[j];
+        const options = targets.get(coord);
+        const onClick = () => {
+            if (options) {
+                if (options.length === 1 && !options[0].endsWith("D")) play(options[0]);
+                else setChoices(options);
+            } else select(side === position.side && selected !== coord ? coord : "");
+        };
 
-    const [isShootDialogOpen, setShootDialogOpen] = useState(false);
-    const [shootAction, setShootAction] = useState<{ fn: (res: boolean) => () => void }>({ fn: () => () => {} });
-    const [putCandidates, setPutCandidates] = useState<[string, number][]>([]);
-    const [putAction, setPutAction] = useState<{ fn: (res: number) => () => void }>({ fn: () => () => {} });
-    const [isDemiseDialogOpen, setDemiseDialogOpen] = useState(false);
-    const [isPutDialogOpen, setPutDialogOpen] = useState(false);
-    const demiseAction = (res: boolean) => async () => {
-        setDemiseDialogOpen(false);
-        if (res) {
-            await post("move", { mfen: "D" });
-            setState(new State(-1, [], Side.None, 0));
-            setCount((c) => c + 1);
-        }
-    };
-
-    const [state, setState] = useState<State>(new State(-1, [], Side.None, 0));
-
-    const board = Array(64)
-        .fill(0)
-        .map((_, i) => {
-            const iy = Math.floor((63 - i) / 8);
-            const ix = i % 8;
-            const j = iy * 8 + ix;
-            const [pt, side] = position.piece(ix, iy);
-            let puttable =
-                side == Side.None && ((state.side == Side.Black && iy <= 4) || (state.side == Side.White && iy >= 3));
-            if (state.side != Side.None) {
-                const count =
-                    position.side == Side.Black ? position.hand_black[state.hand] : position.hand_white[state.hand];
-                if (
-                    state.hand == PieceType.Arrow &&
-                    side == state.side &&
-                    count > 0 &&
-                    (pt == PieceType.Archer0 || pt == PieceType.Archer1)
-                ) {
-                    puttable = true;
-                }
-            }
-            const onClick = async () => {
-                if (state.movables.includes(j)) {
-                    const from = position.square(state.selected);
-                    const to = position.square(j);
-                    let mfen = from + to;
-                    const pt2 = position.piece_index(state.selected)[0];
-                    if (pt2 == PieceType.Archer1 || pt2 == PieceType.Archer2) {
-                        if (state.movables.filter((v) => v == j).length == 2) {
-                            setShootAction({
-                                fn: (res: boolean) => async () => {
-                                    mfen += res ? "S" : "";
-                                    setShootDialogOpen(false);
-                                    await post("move", { mfen: mfen });
-                                    dispatch(setHistory([state.selected, j]));
-                                    setState(new State(-1, [], Side.None, 0));
-                                    setCount((c) => c + 1);
-                                }
-                            });
-                            setShootDialogOpen(true);
-                            return;
-                        }
-                        mfen += "S";
-                    }
-                    await post("move", { mfen: mfen });
-                    dispatch(setHistory([state.selected, j]));
-                    setState(new State(-1, [], Side.None, 0));
-                    setCount((c) => c + 1);
-                    return;
-                }
-                if (puttable) {
-                    const to = position.square(j);
-                    const hand = position.side == Side.Black ? position.hand_black : position.hand_white;
-                    const typ = position.piece_mfen(state.hand, position.side);
-                    if (state.hand == PieceType.Archer0 && hand[PieceType.Arrow] > 0) {
-                        if (hand[PieceType.Arrow] >= 2) {
-                            setPutCandidates([
-                                ["0本", 0],
-                                ["1本", 1],
-                                ["2本", 2]
-                            ]);
-                        } else {
-                            setPutCandidates([
-                                ["0本", 0],
-                                ["1本", 1]
-                            ]);
-                        }
-                        setPutAction({
-                            fn: (res) => async () => {
-                                setPutDialogOpen(false);
-                                await post("move", { mfen: to + String.fromCharCode(typ.charCodeAt(0) + res) });
-                                dispatch(setHistory([j]));
-                                setState(new State(-1, [], Side.None, 0));
-                                setCount((c) => c + 1);
-                            }
-                        });
-                        setPutDialogOpen(true);
-                        return;
-                    }
-                    await post("move", { mfen: to + typ });
-                    dispatch(setHistory([j]));
-                    setState(new State(-1, [], Side.None, 0));
-                    setCount((c) => c + 1);
-                    return;
-                }
-                dispatch(setHistory([]));
-                if (side != position.side) {
-                    setState(new State(-1, [], Side.None, 0));
-                } else {
-                    const movables = position.movable(ix, iy);
-                    setState(new State(j, movables, Side.None, 0));
-                }
-            };
-            const demise = side == Side.None ? 0 : position.demise[side - 1];
-            return (
-                <div
-                    key={j}
-                    data-border={iy == 3 || iy == 5}
-                    className="box-border border-b-2 border-r-2 border-black bg-[bisque]
-                        data-[border=true]:border-b-red-600">
-                    <div
-                        onClick={onClick}
-                        data-rev={side == Side.White}
-                        data-piece={side == position.side || state.movables.includes(j) || puttable}
-                        data-selected={state.selected == j}
-                        data-movable={state.movables.includes(j) || puttable}
-                        data-history={history.includes(j)}
-                        className="flex aspect-square h-full w-full select-none items-center justify-center border-2
-                            border-[bisque] data-[rev=true]:rotate-180 data-[piece=true]:cursor-pointer
-                            data-[history=true]:border-[lightsalmon] data-[movable=true]:border-[darksalmon]
-                            data-[selected=true]:border-red-500 data-[history=true]:bg-[lightsalmon]
-                            data-[movable=true]:bg-[darksalmon]">
-                        {pt == PieceType.None ? <></> : <Piece pt={pt} demise={demise} />}
-                    </div>
-                </div>
-            );
-        });
+        const demise = side == Side.None ? 0 : position.demise[side - 1];
+        return (
+            <div
+                key={j}
+                data-border={iy == 3 || iy == 5}
+                className="box-border border-b-2 border-r-2 border-black bg-[bisque] data-[border=true]:border-b-red-600">
+                <button
+                    aria-label={coord}
+                    onClick={onClick}
+                    data-rev={side == Side.White}
+                    data-piece={side == position.side || !!options}
+                    data-selected={selected === coord}
+                    data-movable={!!options}
+                    data-history={!selected && last.includes(coord)}
+                    className="flex aspect-square h-full w-full select-none items-center justify-center border-2
+                        border-[bisque] data-[rev=true]:rotate-180 data-[piece=true]:cursor-pointer
+                        data-[history=true]:border-[lightsalmon] data-[movable=true]:border-[darksalmon]
+                        data-[selected=true]:border-red-500 data-[history=true]:bg-[lightsalmon]
+                        data-[movable=true]:bg-[darksalmon]">
+                    {pt == PieceType.None ? <></> : <Piece pt={pt} demise={demise} />}
+                </button>
+            </div>
+        );
+    });
     const file = [..."ABCDEFGH"].map((v, i) => {
         return (
             <div key={i} className="flex select-none items-center justify-center">
@@ -183,73 +98,28 @@ function Board(props: BoardProps) {
             );
         });
     const hand = (side: Side) => {
-        const hand = side == Side.Black ? position.hand_black : position.hand_white;
-        const pts = [
-            PieceType.Archer0,
-            PieceType.Arrow,
-            PieceType.Knight,
-            PieceType.General,
-            PieceType.Heavy,
-            PieceType.Light
-        ];
-        return pts.map((pt, i) => {
-            const n = hand[pt];
-            if (n == 0) {
-                const onClick = () => {
-                    if (position.side == side) {
-                        dispatch(setHistory([]));
-                        setState(new State(-1, [], Side.None, 0));
-                    }
-                };
-                return (
-                    <div key={i} onClick={onClick} className="flex w-fit">
-                        <div
-                            data-selected={side == state.side && i == state.hand}
-                            className="aspect-square h-full"></div>
-                        <div className="h-full w-5"></div>
+        const counts = side === Side.Black ? position.hand_black : position.hand_white;
+        return handPieces.map(([pt, code, name]) => {
+            const n = counts[pt];
+            return (
+                <button
+                    key={pt}
+                    aria-label={name}
+                    disabled={!n || side !== position.side}
+                    data-selected={side === position.side && selected === code}
+                    className="flex w-fit data-[selected=true]:bg-red-500"
+                    onClick={() => select(selected === code ? "" : code)}>
+                    <div className="aspect-square h-full border-2 border-transparent">
+                        {n > 0 && <Piece pt={pt} demise={0} />}
                     </div>
-                );
-            } else {
-                const count = n == 1 ? "" : n.toString();
-                const onClick = () => {
-                    if (position.side == side) {
-                        dispatch(setHistory([]));
-                        setState(new State(-1, [], side, pt));
-                    } else {
-                        dispatch(setHistory([]));
-                        setState(new State(-1, [], Side.None, 0));
-                    }
-                };
-                return (
-                    <div
-                        key={i}
-                        data-selected={side == state.side && pt == state.hand}
-                        className="flex w-fit cursor-pointer data-[selected=true]:bg-red-500"
-                        onClick={onClick}>
-                        <div className="aspect-square h-full border-2 border-transparent">
-                            <Piece pt={pt} demise={0} />
-                        </div>
-                        <div className="h-full w-5 text-base">{count}</div>
-                    </div>
-                );
-            }
+                    <div className="h-full w-5 text-base">{n > 1 ? n : ""}</div>
+                </button>
+            );
         });
     };
+    const [isDemiseDialogOpen, setDemiseDialogOpen] = useState(false);
     const demise = (side: Side) => {
-        let disabled = true;
-        if (position.side == side && position.demise[side - 1] < 2) {
-            const search = position.demise[side - 1] % 2 == 0 ? PieceType.Prince : PieceType.King;
-            for (let i = 0; i < 64; i++) {
-                const [pt, s] = position.piece_index(i);
-                if (s != side) {
-                    continue;
-                }
-                if (pt == search) {
-                    disabled = false;
-                    break;
-                }
-            }
-        }
+        const disabled = side !== position.side || !game.legal.includes("D");
         return (
             <button
                 data-rev={side == Side.White}
@@ -266,25 +136,14 @@ function Board(props: BoardProps) {
     return (
         <>
             <Dialog
-                text="矢を打ちますか？"
-                isOpen={isShootDialogOpen}
-                onClose={() => {
-                    setShootDialogOpen(false);
+                text="指し手を選択"
+                isOpen={choices.length > 0}
+                onClose={() => setChoices([])}
+                candidates={[...choices.map((move): [string, string] => [option(move), move]), ["取消", ""]]}
+                action={(move) => () => {
+                    setChoices([]);
+                    if (move) play(move);
                 }}
-                candidates={[
-                    ["はい", true],
-                    ["いいえ", false]
-                ]}
-                action={shootAction.fn}
-            />
-            <Dialog
-                text="何本の矢を装填しますか？"
-                isOpen={isPutDialogOpen}
-                onClose={() => {
-                    setPutDialogOpen(false);
-                }}
-                candidates={putCandidates}
-                action={putAction.fn}
             />
             <Dialog
                 text="本当に譲位しますか？"
@@ -296,9 +155,12 @@ function Board(props: BoardProps) {
                     ["はい", true],
                     ["いいえ", false]
                 ]}
-                action={demiseAction}
+                action={(yes) => () => {
+                    setDemiseDialogOpen(false);
+                    if (yes) play("D");
+                }}
             />
-            <div className="flex h-full w-fit gap-2">
+            <div className="board-layout flex w-fit gap-2">
                 <div className="flex h-full rotate-180 flex-col justify-end gap-1">
                     <div
                         data-show={position.side == Side.White}
@@ -308,7 +170,7 @@ function Board(props: BoardProps) {
                     </div>
                     <div className="rotate-180 border border-black bg-white px-1">☖ 後手</div>
                     {demise(Side.White)}
-                    <div className="grid h-[calc((100%-40px)/8*6)] w-fit grid-rows-6 bg-[goldenrod]">
+                    <div className="hand grid h-[calc((100%-40px)/8*6)] w-fit grid-rows-6 bg-[goldenrod]">
                         {hand(Side.White)}
                     </div>
                 </div>
@@ -333,7 +195,7 @@ function Board(props: BoardProps) {
                     </div>
                     <div className="border border-black bg-white px-1">☗ 先手</div>
                     {demise(Side.Black)}
-                    <div className="grid h-[calc((100%-40px)/8*6)] w-fit grid-rows-6 bg-[goldenrod]">
+                    <div className="hand grid h-[calc((100%-40px)/8*6)] w-fit grid-rows-6 bg-[goldenrod]">
                         {hand(Side.Black)}
                     </div>
                 </div>
@@ -341,5 +203,3 @@ function Board(props: BoardProps) {
         </>
     );
 }
-
-export default Board;

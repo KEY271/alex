@@ -29,6 +29,10 @@ const PARAM_DEMISE_VALUE: i16 = 200;
 
 static KKPEE: LazyLock<Vec<Value>> = LazyLock::new(|| init_kkpee());
 
+pub(crate) fn initialize() {
+    LazyLock::force(&KKPEE);
+}
+
 fn index_kkpee(bking: usize, wking: usize, sq: usize, pc: Piece, m1: usize, m2: usize) -> usize {
     bking * SQUARE_NB * SQUARE_NB * PIECE_NB * 3 * 3
         + wking * SQUARE_NB * PIECE_NB * 3 * 3

@@ -8,3 +8,31 @@ body,
     background-color: #b3d6ff;
     height: 100%;
 }
+
+/* Keep the original square board and two stands beside the move record. */
+.board-layout {
+    flex: none;
+    height: min(100%, calc(80vw - 300px));
+}
+@media (max-width: 800px) {
+    .board-layout {
+        height: calc(80vw - 54px);
+        max-height: 60vh;
+    }
+    aside {
+        flex: none;
+    }
+}
+@media (max-width: 500px) {
+    .board-layout {
+        font-size: 11px;
+        gap: 3px;
+    }
+    .board-layout .p-1 {
+        padding: 1px;
+    }
+    .board-layout .hand .w-5 {
+        width: 12px;
+        font-size: 11px;
+    }
+}

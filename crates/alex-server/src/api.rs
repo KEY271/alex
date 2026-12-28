@@ -1,56 +1,205 @@
-use std::{
-    str::FromStr,
-    sync::{Arc, Mutex},
-};
-
-use axum::{extract::State, Json};
-use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
 
 use alex::{
+    movegen::{GenType, MoveList},
     position::Position,
     search::search,
-    types::{move_to_mfen, Value},
+    types::{move_to_mfen, Move, PieceType, Side, Square, Value, MOVE_DEMISE},
 };
+use axum::{extract::State, http::StatusCode, Json};
+use serde::{Deserialize, Serialize};
 
-pub async fn get_board(State(position): State<Arc<Mutex<Position>>>) -> String {
-    println!("GET: /api/board");
-    position.lock().unwrap().to_string()
+const INITIAL: &str = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0";
+type Shared = Arc<Mutex<Game>>;
+type Error = (StatusCode, &'static str);
+type Reply = Result<Json<Snapshot>, Error>;
+
+pub struct Game {
+    position: Position,
+    startpos: String,
+    moves: Vec<(Move, Side)>,
+    current: usize,
+    revision: u64,
 }
 
-#[derive(Deserialize)]
-pub struct BoardMfen {
-    mfen: String,
-}
-
-pub async fn post_board(State(position): State<Arc<Mutex<Position>>>, Json(mfen): Json<BoardMfen>) {
-    println!("POST: /api/board; {}", mfen.mfen);
-    let mut position = position.lock().unwrap();
-    *position = Position::from_str(&mfen.mfen).unwrap();
-}
-
-#[derive(Deserialize)]
-pub struct MoveMfen {
-    mfen: String,
-}
-
-pub async fn post_move(State(position): State<Arc<Mutex<Position>>>, Json(m): Json<MoveMfen>) {
-    println!("POST: /api/move; {}", m.mfen);
-    let mut position = position.lock().unwrap();
-    if let Ok(mv) = position.read_move(m.mfen.clone()) {
-        if position.is_pseudo_legal(mv) {
-            position.do_move(mv, None);
-        } else {
-            println!("illegal move: {}", m.mfen);
+impl Default for Game {
+    fn default() -> Self {
+        Self {
+            position: INITIAL.parse().unwrap(),
+            startpos: INITIAL.into(),
+            moves: vec![],
+            current: 0,
+            revision: 0,
         }
-    } else {
-        println!("unknown move: {}", m.mfen);
     }
+}
+
+#[derive(Serialize)]
+pub struct Snapshot {
+    mfen: String,
+    startpos: String,
+    moves: Vec<String>,
+    current: usize,
+    revision: u64,
+    legal: Vec<String>,
+    check: bool,
+}
+
+fn notation(mv: Move, side: Side) -> String {
+    if mv == MOVE_DEMISE {
+        "D".into()
+    } else {
+        move_to_mfen(mv, side)
+    }
+}
+
+impl Game {
+    fn check_revision(&self, expected: Option<u64>) -> Result<(), Error> {
+        if expected.is_some_and(|r| r != self.revision) {
+            return Err((
+                StatusCode::CONFLICT,
+                "局面が変更されました。最新の棋譜を確認してください。",
+            ));
+        }
+        Ok(())
+    }
+
+    fn legal(&self) -> Vec<(String, Move)> {
+        let p = &self.position;
+        let mut list = MoveList::new();
+        list.generate(p, GenType::Legal);
+        let mut moves = Vec::new();
+        for i in 0..list.size {
+            let mv = list.at(i).mv;
+            moves.push((notation(mv, p.side), mv));
+        }
+        // The GUI also allows transferring the crown before choosing a move.
+        let side = p.side as usize;
+        let next = if p.demise[side] == 0 {
+            PieceType::Prince
+        } else {
+            PieceType::King
+        };
+        let sq = p.piece_list[side][next as usize][0];
+        if p.demise[side] < 2 && sq != Square::NONE && !p.is_attacked(sq, p.side) {
+            moves.push(("D".into(), MOVE_DEMISE));
+        }
+        moves
+    }
+
+    fn snapshot(&self) -> Json<Snapshot> {
+        Json(Snapshot {
+            mfen: self.position.to_string(),
+            startpos: self.startpos.clone(),
+            moves: self
+                .moves
+                .iter()
+                .map(|&(mv, side)| notation(mv, side))
+                .collect(),
+            current: self.current,
+            revision: self.revision,
+            legal: self.legal().into_iter().map(|(name, _)| name).collect(),
+            check: self.position.checkers() != 0,
+        })
+    }
+
+    fn play(&mut self, name: &str) -> Reply {
+        let (_, mv) = self
+            .legal()
+            .into_iter()
+            .find(|(s, _)| s == name)
+            .ok_or((StatusCode::BAD_REQUEST, "この局面では指せない手です。"))?;
+        self.moves.truncate(self.current);
+        self.moves.push((mv, self.position.side));
+        self.position.do_move(mv, None);
+        self.current += 1;
+        self.revision += 1;
+        Ok(self.snapshot())
+    }
+
+    fn seek(&mut self, target: usize) -> Reply {
+        if target > self.moves.len() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "指定された手数は棋譜にありません。",
+            ));
+        }
+        while self.current < target {
+            self.position.do_move(self.moves[self.current].0, None);
+            self.current += 1;
+        }
+        while self.current > target {
+            self.current -= 1;
+            self.position.undo_move(self.moves[self.current].0);
+        }
+        self.revision += 1;
+        Ok(self.snapshot())
+    }
+}
+
+pub async fn get_game(State(state): State<Shared>) -> Json<Snapshot> {
+    state.lock().unwrap().snapshot()
+}
+
+pub async fn get_board(State(state): State<Shared>) -> String {
+    state.lock().unwrap().position.to_string()
+}
+
+#[derive(Deserialize)]
+pub struct Setup {
+    mfen: Option<String>,
+    revision: Option<u64>,
+}
+
+pub async fn post_board(State(state): State<Shared>, Json(setup): Json<Setup>) -> Reply {
+    let mut game = state.lock().unwrap();
+    game.check_revision(setup.revision)?;
+    let startpos = setup.mfen.unwrap_or_else(|| INITIAL.to_owned());
+    let position = startpos
+        .parse::<Position>()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "局面が不正です。"))?;
+    if position.is_attacked(position.crown_sq(!position.side), !position.side) {
+        return Err((StatusCode::BAD_REQUEST, "相手の王に王手がかかっています。"));
+    }
+    *game = Game {
+        position,
+        startpos,
+        revision: game.revision + 1,
+        moves: vec![],
+        current: 0,
+    };
+    Ok(game.snapshot())
+}
+
+#[derive(Deserialize)]
+pub struct Play {
+    mfen: String,
+    revision: Option<u64>,
+}
+
+pub async fn post_move(State(state): State<Shared>, Json(m): Json<Play>) -> Reply {
+    let mut game = state.lock().unwrap();
+    game.check_revision(m.revision)?;
+    game.play(&m.mfen)
+}
+
+#[derive(Deserialize)]
+pub struct Current {
+    current: usize,
+    revision: Option<u64>,
+}
+
+pub async fn post_current(State(state): State<Shared>, Json(c): Json<Current>) -> Reply {
+    let mut game = state.lock().unwrap();
+    game.check_revision(c.revision)?;
+    game.seek(c.current)
 }
 
 #[derive(Deserialize)]
 pub struct Go {
-    mfen: String,
     time: f64,
+    revision: Option<u64>,
+    mfen: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -62,34 +211,164 @@ pub struct Bestmove {
     pv: Vec<String>,
 }
 
-pub async fn post_bestmove(Json(bmv): Json<Go>) -> Json<Bestmove> {
-    println!("POST: /api/bestmove; {}, {}s", bmv.mfen, bmv.time);
-    let mut position = Position::from_str(&bmv.mfen).unwrap();
-    if let Some(info) = search(&mut position, bmv.time) {
-        let mut root_moves = Vec::new();
-        let mut pv = Vec::new();
+pub async fn post_bestmove(
+    State(state): State<Shared>,
+    Json(go): Json<Go>,
+) -> Result<Json<Bestmove>, Error> {
+    if !(0.1..=100.0).contains(&go.time) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "考慮時間は 0.1〜100 秒で指定してください。",
+        ));
+    }
+    let (mut position, revision) = {
+        let game = state.lock().unwrap();
+        game.check_revision(go.revision)?;
+        let position = match go.mfen {
+            Some(s) => s
+                .parse()
+                .map_err(|_| (StatusCode::BAD_REQUEST, "局面が不正です。"))?,
+            None => game.position.clone(),
+        };
+        (position, game.revision)
+    };
+    let side = position.side;
+    let info = tokio::task::spawn_blocking(move || search(&mut position, go.time))
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "探索に失敗しました。"))?;
+    state.lock().unwrap().check_revision(Some(revision))?;
+    let mut best = Bestmove {
+        mfen: "resign".into(),
+        depth: 0,
+        value: 0,
+        root_moves: vec![],
+        pv: vec![],
+    };
+    if let Some(info) = info {
+        best.mfen = notation(info.mv, side);
+        best.depth = info.depth;
+        best.value = info.value;
         for (mv, value, line) in info.root_moves {
-            root_moves.push((move_to_mfen(mv, position.side), value));
+            best.root_moves.push((notation(mv, side), value));
             if mv == info.mv {
-                for mv in line {
-                    pv.push(move_to_mfen(mv, position.side));
+                let mut turn = !side;
+                for reply in line {
+                    best.pv.push(notation(reply, turn));
+                    turn = !turn;
                 }
             }
         }
-        Json(Bestmove {
-            mfen: move_to_mfen(info.mv, position.side),
-            depth: info.depth,
-            value: info.value,
-            root_moves,
-            pv,
-        })
-    } else {
-        Json(Bestmove {
-            mfen: "resign".to_string(),
-            depth: 0,
-            value: 0,
-            root_moves: Vec::new(),
-            pv: Vec::new(),
-        })
+    }
+    Ok(Json(best))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seek_and_replace_continuation() {
+        let mut game = Game::default();
+        let first = game.play("B1A3").unwrap();
+        let second = game.play("G7G6").unwrap();
+        assert_eq!(game.seek(0).unwrap().mfen, INITIAL);
+        assert_eq!(game.seek(2).unwrap().mfen, second.mfen);
+        let restored = game.seek(1).unwrap();
+        assert_eq!(restored.mfen, first.mfen);
+        assert_eq!(restored.moves, second.moves);
+        assert_eq!(game.play("A7A6").unwrap().moves, ["B1A3", "A7A6"]);
+        assert_eq!(game.seek(0).unwrap().mfen, INITIAL);
+    }
+
+    #[test]
+    fn invalid_action_preserves_future() {
+        let mut game = Game::default();
+        let first = game.play("B1A3").unwrap();
+        let before = game.seek(0).unwrap();
+        assert!(game.play("A1A1").is_err());
+        assert!(game.play("A7A6").is_err());
+        assert!(game.seek(2).is_err());
+        assert_eq!(
+            game.check_revision(Some(first.revision)).unwrap_err().0,
+            StatusCode::CONFLICT
+        );
+        let after = game.snapshot();
+        assert_eq!(after.moves, before.moves);
+        assert_eq!(after.revision, before.revision);
+        assert_eq!(after.current, 0);
+        assert_eq!(after.mfen, INITIAL);
+    }
+
+    #[test]
+    fn standalone_demise_keeps_side_and_can_be_undone() {
+        let mut game = Game::default();
+        let first = game.play("D").unwrap();
+        assert_eq!(first.moves, ["D"]);
+        assert!(first.mfen.ends_with(" b - 1 0"));
+        let second = game.play("A2A3").unwrap();
+        assert_eq!(game.seek(0).unwrap().mfen, INITIAL);
+        assert_eq!(game.seek(2).unwrap().mfen, second.mfen);
+        assert_eq!(game.seek(1).unwrap().mfen, first.mfen);
+        assert_eq!(game.position.states.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn analysis_does_not_change_the_record() {
+        let state = Arc::new(Mutex::new(Game::default()));
+        let go = Go {
+            time: 1.0,
+            revision: Some(0),
+            mfen: None,
+        };
+        let result = post_bestmove(State(state.clone()), Json(go)).await.unwrap();
+        let mut game = state.lock().unwrap();
+        assert_eq!(game.position.to_string(), INITIAL);
+        assert_eq!(game.revision, 0);
+        assert!(game.moves.is_empty());
+        assert!(result.depth > 0);
+        assert!(game.play(&result.mfen).is_ok());
+        for mv in &result.pv {
+            assert!(game.play(mv).is_ok(), "invalid PV move {mv}");
+        }
+    }
+
+    #[tokio::test]
+    async fn special_moves_and_reset() {
+        let state = Arc::new(Mutex::new(Game::default()));
+        let setup = "3k4/8/8/8/8/8/8/B3K3 b AR2l 0 0";
+        let initial = post_board(
+            State(state.clone()),
+            Json(Setup {
+                mfen: Some(setup.into()),
+                revision: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(initial.legal.iter().any(|s| s == "A1A2S"));
+        assert!(initial.legal.iter().any(|s| s == "A1A2"));
+        assert!(initial.legal.iter().any(|s| s == "F3C"));
+        {
+            let mut game = state.lock().unwrap();
+            for mv in ["A1A2S", "F3C", "A1R"] {
+                let played = game.play(mv).unwrap();
+                assert_eq!(game.seek(0).unwrap().mfen, initial.mfen);
+                assert_eq!(game.seek(1).unwrap().mfen, played.mfen);
+                assert_eq!(game.seek(0).unwrap().mfen, initial.mfen);
+            }
+        }
+        let reset = post_board(
+            State(state.clone()),
+            Json(Setup {
+                mfen: None,
+                revision: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(reset.moves.is_empty());
+        assert_eq!(reset.current, 0);
+        assert_eq!(reset.mfen, INITIAL);
+        assert_eq!(get_game(State(state)).await.revision, reset.revision);
     }
 }

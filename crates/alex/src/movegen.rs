@@ -32,9 +32,7 @@ impl MoveList {
     }
 
     pub fn push(&mut self, mv: Move) {
-        unsafe {
-            (*self.moves.get_unchecked_mut(self.size).as_mut_ptr()).mv = mv;
-        }
+        self.moves[self.size].write(ExtMove { mv, score: 0 });
         self.size += 1;
     }
 

@@ -12,10 +12,11 @@ cli:
     cargo watch --ignore "client/" -x "run --bin alex-cli"
 build:
     #!/bin/bash
+    set -e
     cd client
     npm run build
     cd ..
-    mkdir ./static
+    mkdir -p ./static
     cp -r ./client/dist/* ./static
 run:
     #!/bin/bash
