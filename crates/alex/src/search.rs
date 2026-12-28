@@ -445,14 +445,14 @@ impl Node<'_> {
     // Scale with depth and move number. Give special moves and wide
     // windows one extra ply each, and always leave at least one reply.
     fn reduction(self, mv: Move, index: usize, pv_node: bool, history: i32) -> usize {
-        if self.depth < 3 || index < 3 {
+        if self.depth < 3 || index == 0 {
             return 0;
         }
         let special = get_move_type(mv) != MoveType::Normal;
         let scale = self.depth * (index + 1);
         let reduction =
-            1 + usize::from(scale >= 36) + usize::from(scale >= 100) + usize::from(scale >= 240);
-        // Require several failed probes before spending less on a move.
+            2 + usize::from(scale >= 36) + usize::from(scale >= 100) + usize::from(scale >= 240);
+        // Trust a history score only after repeated updates.
         // A promising reply gets extra depth even in a scout window.
         let adjustment = 128;
         let extra = usize::from(history <= -adjustment && !pv_node);
@@ -1041,15 +1041,14 @@ mod tests {
             pv: &[],
         };
         let quiet = position.read_move("E1E2".into()).unwrap();
-        assert_eq!(node.reduction(quiet, 2, false, 0), 0);
-        assert_eq!(node.reduction(quiet, 3, false, 0), 1);
-        assert_eq!(node.reduction(quiet, 20, false, 0), 3);
-        assert_eq!(node.reduction(quiet, 20, true, 0), 2);
-        assert_eq!(node.reduction(quiet, 20, false, 128), 2);
-        assert_eq!(node.reduction(quiet, 20, false, -128), 4);
-        assert_eq!(node.reduction(quiet, 20, true, -128), 2);
+        assert_eq!(node.reduction(quiet, 0, false, 0), 0);
+        assert_eq!(node.reduction(quiet, 1, false, 0), 2);
+        assert_eq!(node.reduction(quiet, 20, false, 0), 4);
+        assert_eq!(node.reduction(quiet, 20, true, 0), 3);
+        assert_eq!(node.reduction(quiet, 20, false, 128), 3);
+        assert_eq!(node.reduction(quiet, 6, false, -128), 4);
+        assert_eq!(node.reduction(quiet, 6, true, -128), 2);
         assert_eq!(node.reduction(quiet, 50, false, -512), 4);
-        assert_eq!(node.reduction(quiet, 2, false, -512), 0);
         for depth in [2, 3] {
             assert_eq!(
                 Node { depth, ..node }.reduction(quiet, 100, false, 0),
@@ -1058,8 +1057,8 @@ mod tests {
         }
         for action in ["A1B1S", "F3C", "A2A1", "A1R"] {
             let mv = position.read_move(action.into()).unwrap();
-            assert_eq!(node.reduction(mv, 3, false, 0), 0, "{action}");
-            assert_eq!(node.reduction(mv, 20, false, 0), 2, "{action}");
+            assert_eq!(node.reduction(mv, 3, false, 0), 1, "{action}");
+            assert_eq!(node.reduction(mv, 20, false, 0), 3, "{action}");
         }
     }
 
