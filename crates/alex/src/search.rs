@@ -5,6 +5,7 @@ use super::{
     movegen::{GenType, MoveList},
     movepick::{MoveOrdering, MovePicker},
     position::Position,
+    tt::{Entry, Table},
     types::{get_capture, Move, PieceType, Value, MAX_PLY, VALUE_INF, VALUE_WIN},
 };
 
@@ -39,6 +40,7 @@ impl TimeKeeper {
 struct SearchContext {
     timer: TimeKeeper,
     ordering: MoveOrdering,
+    table: Table,
     root_depth: usize,
 }
 
@@ -46,6 +48,7 @@ impl SearchContext {
     fn new(duration: Duration) -> Self {
         Self {
             ordering: MoveOrdering::new(),
+            table: Table::new(),
             timer: TimeKeeper::new(duration),
             root_depth: 0,
         }
@@ -173,20 +176,26 @@ fn search_node(
         return qsearch(position, alpha, beta, 0, &mut context.timer);
     }
     context.timer.visit_node()?;
+    let key = position.zobrist_key();
+    let hit = context.table.probe(key);
+    if let Some(value) = hit.and_then(|entry| entry.cutoff(depth, alpha, beta)) {
+        return Some(value);
+    }
     let ply = context.root_depth - depth;
+    let original_alpha = alpha;
 
     let mut line = Line::new();
 
     let mut bestvalue = -VALUE_INF;
     let mut alpha = alpha;
 
-    let mut picker = MovePicker::with_pv(position, pv.first().copied());
-    let mut move_count = 0;
+    let mut picker =
+        MovePicker::for_search(position, pv.first().copied(), hit.map(|entry| entry.mv));
+    let mut best_move = None;
     while let Some(mv) = picker.next_ordered(position, Some((&context.ordering, ply))) {
         if !position.is_legal(mv) {
             continue;
         }
-        move_count += 1;
 
         position.do_move(mv, None);
         let child = search_node(
@@ -203,6 +212,7 @@ fn search_node(
 
         if ev > bestvalue {
             bestvalue = ev;
+            best_move = Some(mv);
         }
         if ev > alpha {
             alpha = ev;
@@ -222,11 +232,14 @@ fn search_node(
         }
     }
 
-    Some(if move_count == 0 {
-        -VALUE_WIN
+    if let Some(mv) = best_move {
+        context
+            .table
+            .store(Entry::new(key, depth, mv, bestvalue, original_alpha, beta));
+        Some(bestvalue)
     } else {
-        bestvalue
-    })
+        Some(-VALUE_WIN)
+    }
 }
 
 fn qsearch(
@@ -308,6 +321,56 @@ mod tests {
     }
 
     #[test]
+    fn table_hit_cuts_off_without_truncating_an_in_window_pv() {
+        let mut position: Position = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0"
+            .parse()
+            .unwrap();
+        let mut context = SearchContext::new(Duration::MAX);
+        context.root_depth = 3;
+        let mut line = Line::new();
+        let value = search_node(
+            &mut position,
+            -VALUE_INF,
+            VALUE_INF,
+            2,
+            &mut context,
+            &mut line,
+            &[],
+        )
+        .unwrap();
+        let expected = line.as_slice().to_vec();
+        assert_eq!(expected.len(), 2);
+        let nodes = context.timer.nodes;
+        assert_eq!(
+            search_node(
+                &mut position,
+                value - 1,
+                value,
+                2,
+                &mut context,
+                &mut line,
+                &[]
+            ),
+            Some(value)
+        );
+        assert_eq!(context.timer.nodes, nodes + 1);
+        assert!(line.as_slice().is_empty());
+        assert_eq!(
+            search_node(
+                &mut position,
+                -VALUE_INF,
+                VALUE_INF,
+                2,
+                &mut context,
+                &mut line,
+                &[]
+            ),
+            Some(value)
+        );
+        assert_eq!(line.as_slice(), expected);
+    }
+
+    #[test]
     fn timeout_in_qsearch_restores_position() {
         let mut position: Position = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0"
             .parse()
@@ -327,6 +390,7 @@ mod tests {
         );
         assert_eq!(result, None);
         assert_eq!(context.timer.nodes, 256);
+        assert!(context.table.probe(position.zobrist_key()).is_none());
         assert!(position == original);
     }
 }

@@ -18,8 +18,8 @@ pub struct MovePicker {
     cur: usize,
     moves: MoveList,
     stage: Stage,
-    pv: Option<Move>,
-    pv_pending: bool,
+    preferred: Option<Move>,
+    preferred_pending: bool,
 }
 
 const PIECE_VALUES: [i32; PIECE_TYPE_NB] = [0, 100, 200, 800, 600, 400, 400, 400, 400, 800, 1200];
@@ -100,16 +100,32 @@ fn select_best(moves: &mut [ExtMove], cur: &mut usize) -> Option<Move> {
 
 impl MovePicker {
     pub fn new(position: &Position) -> Self {
-        Self::with_pv(position, None)
+        Self::for_search(position, None, None)
     }
 
-    // The previous PV is valid only while the full path from the root matches.
-    pub(crate) fn with_pv(position: &Position, pv: Option<Move>) -> Self {
+    pub(crate) fn for_search(position: &Position, pv: Option<Move>, tt_move: Option<Move>) -> Self {
+        // The PV has an identical root path. A table move must also match a
+        // generated candidate, including the capture and crown transfer bits.
+        let mut moves = MoveList::new();
+        let preferred = pv.or_else(|| {
+            let mv = tt_move?;
+            let kind = if position.checkers() != 0 {
+                GenType::Evasion
+            } else if get_capture(mv) != crate::types::PieceType::None {
+                GenType::Captures
+            } else {
+                GenType::NonCaptures
+            };
+            moves.generate(position, kind);
+            let found = moves.slice(0).iter().any(|candidate| candidate.mv == mv);
+            moves.size = 0;
+            found.then_some(mv)
+        });
         MovePicker {
-            pv,
-            pv_pending: pv.is_some(),
+            preferred,
+            preferred_pending: preferred.is_some(),
             cur: 0,
-            moves: MoveList::new(),
+            moves,
             stage: if position.checkers() != 0 {
                 Stage::TacticalInit
             } else {
@@ -123,8 +139,8 @@ impl MovePicker {
             cur: 0,
             moves: MoveList::new(),
             stage: Stage::TacticalInit,
-            pv: None,
-            pv_pending: false,
+            preferred: None,
+            preferred_pending: false,
         }
     }
 
@@ -137,12 +153,12 @@ impl MovePicker {
         position: &Position,
         ordering: Option<(&MoveOrdering, usize)>,
     ) -> Option<Move> {
-        if self.pv_pending {
-            self.pv_pending = false;
-            return self.pv;
+        if self.preferred_pending {
+            self.preferred_pending = false;
+            return self.preferred;
         }
         while let Some(mv) = self.next_generated(position, ordering) {
-            if Some(mv) != self.pv {
+            if Some(mv) != self.preferred {
                 return Some(mv);
             }
         }
@@ -262,6 +278,25 @@ mod tests {
     }
 
     #[test]
+    fn table_moves_must_match_generation_and_follow_pv_priority() {
+        let position: Position = "3k4/8/8/8/8/8/8/B3K3 b R2A 0 0".parse().unwrap();
+        let collect = |pv, tt| {
+            let mut picker = MovePicker::for_search(&position, pv, tt);
+            std::iter::from_fn(|| picker.next_move(&position)).collect::<Vec<_>>()
+        };
+        let original = collect(None, None);
+        let drop = position.read_move("F3C".into()).unwrap();
+        let shot = position.read_move("A1A2S".into()).unwrap();
+        let invalid_drop = position.read_move("F7C".into()).unwrap();
+        assert_eq!(collect(None, Some(invalid_drop)), original);
+        assert_eq!(collect(Some(shot), Some(drop))[0], shot);
+        let mut ordered = collect(None, Some(drop));
+        assert_eq!(ordered[0], drop);
+        ordered[0..=original.iter().position(|&mv| mv == drop).unwrap()].rotate_left(1);
+        assert_eq!(ordered, original);
+    }
+
+    #[test]
     fn previous_pv_move_is_first_and_not_repeated() {
         let position: Position = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0"
             .parse()
@@ -269,7 +304,7 @@ mod tests {
         let mut picker = MovePicker::new(&position);
         let mut expected: Vec<_> = std::iter::from_fn(|| picker.next_move(&position)).collect();
         let preferred = expected.pop().unwrap();
-        let mut picker = MovePicker::with_pv(&position, Some(preferred));
+        let mut picker = MovePicker::for_search(&position, Some(preferred), None);
         assert_eq!(picker.next_move(&position), Some(preferred));
         let rest: Vec<_> = std::iter::from_fn(|| picker.next_move(&position)).collect();
         assert_eq!(rest, expected);

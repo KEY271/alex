@@ -177,6 +177,7 @@ mod tests {
 
             let temp = position.clone();
             position.do_move(mv, None);
+            assert_eq!(position.zobrist_key(), crate::zobrist::recompute(&position));
             if position.is_attacked(position.crown_sq(!position.side), !position.side) {
                 println!("board: {}", position);
                 panic!("illegal move.");
@@ -188,6 +189,7 @@ mod tests {
                 panic!("Check failed");
             }
             position.undo_move(mv);
+            assert_eq!(position.zobrist_key(), temp.zobrist_key());
             if !equals(&position, &temp) {
                 println!("old: {}", temp);
                 println!("new: {}", position);

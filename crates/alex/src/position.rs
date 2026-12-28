@@ -12,6 +12,7 @@ use crate::{
         read_file, read_rank, to_hand, Bitboard, Hand, Move, MoveType, Piece, PieceType, Side,
         Square, MOVE_DEMISE, PIECE_TYPE_NB, RANK_NB, SIDE_NB, SQUARE_NB,
     },
+    zobrist,
 };
 
 /// Count of occupation.
@@ -112,6 +113,7 @@ impl StateInfo {
 /// Position.
 #[derive(PartialEq, Eq, Clone)]
 pub struct Position {
+    board_key: u64,
     pub side: Side,
     /// Piece at the square.
     pub grid: [Piece; SQUARE_NB],
@@ -139,6 +141,7 @@ impl Position {
     /// Create an empty board.
     pub fn new() -> Position {
         Position {
+            board_key: 0,
             side: Side::Black,
             grid: [Piece::None; SQUARE_NB],
             boards: [0; PIECE_TYPE_NB],
@@ -151,6 +154,11 @@ impl Position {
             index: [8; SQUARE_NB],
             states: Vec::new(),
         }
+    }
+
+    /// Zobrist key for the board, both hands, both transfer counts and turn.
+    pub fn zobrist_key(&self) -> u64 {
+        self.board_key ^ zobrist::state(self)
     }
 
     pub fn pieces(&self) -> Bitboard {
@@ -220,6 +228,7 @@ impl Position {
         change_bit!(self.boards[pt as usize], sq as usize);
         change_bit!(self.sides[side as usize], sq as usize);
         let p = pt.into_piece(side);
+        self.board_key ^= zobrist::piece(p, sq);
         self.grid[sq as usize] = p;
         self.add_effect(sq, p);
         let count = self.piece_count[side as usize][pt as usize];
@@ -242,6 +251,7 @@ impl Position {
         self.piece_list[side as usize][pt as usize][count - 1] = Square::NONE;
         self.piece_count[side as usize][pt as usize] -= 1;
         self.index[sq as usize] = 8;
+        self.board_key ^= zobrist::piece(p, sq);
         self.grid[sq as usize] = Piece::None;
     }
 
@@ -252,6 +262,7 @@ impl Position {
         change_bit!(self.sides[side as usize], from as usize);
         change_bit!(self.boards[pt as usize], to as usize);
         change_bit!(self.sides[side as usize], to as usize);
+        self.board_key ^= zobrist::piece(p, from) ^ zobrist::piece(p, to);
         self.grid[from as usize] = Piece::None;
         self.grid[to as usize] = p;
         self.remove_effect(from, p);

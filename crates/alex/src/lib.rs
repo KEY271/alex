@@ -8,3 +8,5 @@ pub mod search;
 pub mod types;
 
 mod test;
+mod tt;
+mod zobrist;

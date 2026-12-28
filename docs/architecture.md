@@ -73,6 +73,8 @@ Play best move reuses the current analysis or runs a new search, then follows th
 | [types.rs](../crates/alex/src/types.rs) | Types and bit encodings for squares, sides, pieces, hands, and moves. Formats moves as strings. |
 | [bitboard.rs](../crates/alex/src/bitboard.rs) | Precomputed movement and line tables. Accounts for blockers when calculating arrow paths and two-square heavy infantry advances. |
 | [position.rs](../crates/alex/src/position.rs) | Reads and writes positions, makes and unmakes moves, locates crowned pieces, and detects attacks and checks. |
+| [zobrist.rs](../crates/alex/src/zobrist.rs) | Generates reproducible 64-bit keys for piece placements, hands, transfer counts and the side to move. |
+| [tt.rs](../crates/alex/src/tt.rs) | Caches search bounds, remaining depth and preferred moves by position key. |
 | [movegen.rs](../crates/alex/src/movegen.rs) | Generates candidates by move type, handles check evasions, and filters for legality. |
 | [movepick.rs](../crates/alex/src/movepick.rs) | Orders moves for search. Normally prioritizes high-value captures and generates evasions when in check. |
 | [eval.rs](../crates/alex/src/eval.rs) | Evaluates material on the board and in hand, crown locations, square control, and crown transfer counts. |
@@ -89,6 +91,12 @@ Play best move reuses the current analysis or runs a new search, then follows th
 - `states` stores a stack of information including checking pieces and blockers shielding the king or prince. It starts with one entry, grows by one for each move including a standalone transfer, and shrinks by one on undo.
 
 Changing only `grid` leaves the other representations inconsistent. When changing the effects of a move, check `do_move` and `undo_move` together. Both search and history navigation depend on this pair.
+
+### Position identity and transpositions
+
+`Position::zobrist_key()` combines the incremental board key with the current turn, both hands and both crown transfer counts. The board key distinguishes each archer load and every arrow on the board. The hand keys use the actual counts after a capture or drop, so a loaded archer in hand contributes an empty archer and its arrows separately. Counts of zero and two transfers grant different rights even though both put the crown on the king. Playing `D` followed by a shot produces the same key as the corresponding combined transfer and shot.
+
+Each search shares a table of 2²⁰ slots across iterative deepening passes. A lookup checks the entire key. Normal search uses a stored score for a cutoff only at the same remaining depth and only when the bound proves the score lies outside the open alpha-beta window. It searches in-window hits to build the principal variation. A stored move can still guide ordering at another depth, after the previous principal variation takes priority. Quiescence search does not use the table.
 
 ### Checking legality
 
