@@ -617,7 +617,8 @@ fn qsearch(
     }
 
     // In check we must search evasions, even if the static score exceeds beta.
-    let mut best = if position.checkers() != 0 {
+    let in_check = position.checkers() != 0;
+    let mut best = if in_check {
         -VALUE_INF
     } else {
         keeper.evaluate(position)
@@ -632,6 +633,16 @@ fn qsearch(
             continue;
         }
         position.do_move(mv, None);
+        if !in_check
+            && beta == alpha + 1
+            && !is_demise(mv)
+            && position.checkers() == 0
+            && crate::see::losing_capture(position, mv)
+            && position.search_repetition(base + ply + 1).is_none()
+        {
+            position.undo_move(mv);
+            continue;
+        }
         let child = qsearch(position, -beta, -alpha, ply + 1, base, keeper);
         position.undo_move(mv);
         best = best.max(-child?);
@@ -1065,6 +1076,18 @@ mod tests {
             Some(expected)
         );
         assert!(keeper.nodes > 1);
+    }
+
+    #[test]
+    fn narrow_quiescence_skips_a_losing_capture() {
+        let mut position: Position = "7k/8/8/8/2l5/2l5/8/1N5K b - 0 0".parse().unwrap();
+        let expected = eval(&position);
+        let mut keeper = TimeKeeper::new(Duration::MAX, &DEFAULT);
+        assert_eq!(
+            qsearch(&mut position, expected, expected + 1, 0, 0, &mut keeper),
+            Some(expected)
+        );
+        assert_eq!(keeper.nodes, 1);
     }
 
     #[test]

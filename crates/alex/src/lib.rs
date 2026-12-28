@@ -8,6 +8,7 @@ pub mod position;
 pub mod search;
 pub mod types;
 
+mod see;
 mod test;
 mod tt;
 mod zobrist;

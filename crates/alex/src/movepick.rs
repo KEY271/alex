@@ -3,7 +3,7 @@ use crate::movegen::GenType;
 use super::{
     movegen::MoveList,
     position::Position,
-    types::{get_capture, ExtMove, Move, Side, MAX_PLY, PIECE_TYPE_NB, SIDE_NB},
+    types::{get_capture, ExtMove, Move, Side, MAX_PLY, SIDE_NB},
 };
 
 enum Stage {
@@ -22,7 +22,7 @@ pub struct MovePicker {
     preferred_pending: bool,
 }
 
-const PIECE_VALUES: [i32; PIECE_TYPE_NB] = [0, 100, 200, 800, 600, 400, 400, 400, 400, 800, 1200];
+use crate::see::VALUES as PIECE_VALUES;
 
 fn score_captures(moves: &mut [ExtMove]) {
     for ext_move in moves {
