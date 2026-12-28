@@ -1,7 +1,4 @@
-use std::{
-    mem::MaybeUninit,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use super::{
     eval::{eval, initialize},
@@ -55,69 +52,69 @@ pub fn search(position: &mut Position, time: f64) -> Option<SearchInfo> {
     // One-time evaluation table construction is not part of the thinking time.
     initialize();
     let mut keeper = TimeKeeper::new(Duration::try_from_secs_f64(time).ok()?);
-    let mut depth = 1;
-    let mut result = Vec::new();
-    while depth <= MAX_MOVE {
-        let Some(res) = search_root(&moves, position, -VALUE_INF, VALUE_INF, depth, &mut keeper)
-        else {
+    let mut pv = Vec::new();
+    let mut result = None;
+    for depth in 1..=MAX_MOVE {
+        let Some(lines) = search_root(&moves, position, depth, &mut keeper, &pv) else {
             break;
         };
         if keeper.expired() {
             break;
         }
-        result = res;
-        depth += 1;
+
+        // Keep the first move on ties. A later score may be an upper bound.
+        let (index, best) = lines
+            .iter()
+            .enumerate()
+            .rev()
+            .max_by_key(|(_, entry)| entry.1)?;
+        moves.slice_mut(0)[..=index].rotate_right(1);
+        pv.clear();
+        pv.push(best.0);
+        pv.extend_from_slice(best.2.as_slice());
+        result = Some((depth, best.0, best.1, lines));
     }
-    // max_by_key returns the last max value, so we need to reverse the iterator.
-    if let Some((mv, value, _)) = result.clone().into_iter().rev().max_by_key(|v| v.1) {
-        let mut root_moves = Vec::new();
-        for (mv, value, line) in result {
-            let mut moves = Vec::new();
-            for i in 0..line.size {
-                moves.push(unsafe { *line.moves.get_unchecked(i).as_ptr() });
-            }
-            root_moves.push((mv, value, moves));
-        }
-        Some(SearchInfo {
-            mv,
-            depth: depth - 1,
-            value,
-            root_moves,
-        })
-    } else {
-        None
-    }
+    let (depth, mv, value, lines) = result?;
+    Some(SearchInfo {
+        mv,
+        depth,
+        value,
+        root_moves: lines
+            .into_iter()
+            .map(|(mv, score, line)| (mv, score, line.as_slice().to_vec()))
+            .collect(),
+    })
 }
 
 const MAX_MOVE: usize = 64;
 
-#[derive(Clone)]
 struct Line {
-    moves: [MaybeUninit<Move>; MAX_MOVE],
+    moves: [Move; MAX_MOVE],
     size: usize,
 }
 
 impl Line {
     fn new() -> Self {
         Line {
-            moves: unsafe { MaybeUninit::uninit().assume_init() },
+            moves: [0; MAX_MOVE],
             size: 0,
         }
+    }
+
+    fn as_slice(&self) -> &[Move] {
+        &self.moves[..self.size]
     }
 }
 
 fn search_root(
     moves: &MoveList,
     position: &mut Position,
-    alpha: Value,
-    beta: Value,
     depth: usize,
     keeper: &mut TimeKeeper,
+    pv: &[Move],
 ) -> Option<Vec<(Move, Value, Line)>> {
-    let mut vec = Vec::new();
-
-    let mut alpha = alpha;
-
+    let mut vec = Vec::with_capacity(moves.size);
+    let mut alpha = -VALUE_INF;
     for i in 0..moves.size {
         if keeper.expired() {
             return None;
@@ -125,15 +122,20 @@ fn search_root(
         let mut line = Line::new();
         let mv = moves.at(i).mv;
         position.do_move(mv, None);
-        let child = search_node(position, -beta, -alpha, depth - 1, keeper, &mut line);
+        let child = search_node(
+            position,
+            -VALUE_INF,
+            -alpha,
+            depth - 1,
+            keeper,
+            &mut line,
+            pv.strip_prefix(&[mv]).unwrap_or_default(),
+        );
         position.undo_move(mv);
         let ev = -child?;
         vec.push((mv, ev, line));
         if ev > alpha {
             alpha = ev;
-        }
-        if alpha >= beta {
-            break;
         }
     }
 
@@ -147,6 +149,7 @@ fn search_node(
     depth: usize,
     keeper: &mut TimeKeeper,
     pline: &mut Line,
+    pv: &[Move],
 ) -> Option<Value> {
     pline.size = 0;
     // Count the horizon node only once, in qsearch.
@@ -160,38 +163,39 @@ fn search_node(
     let mut bestvalue = -VALUE_INF;
     let mut alpha = alpha;
 
-    let mut picker = MovePicker::new(position);
+    let mut picker = MovePicker::with_pv(position, pv.first().copied());
     let mut move_count = 0;
-    loop {
-        let mv = picker.next_move(position);
-        if let Some(mv) = mv {
-            if !position.is_legal(mv) {
-                continue;
-            }
-            move_count += 1;
+    while let Some(mv) = picker.next_move(position) {
+        if !position.is_legal(mv) {
+            continue;
+        }
+        move_count += 1;
 
-            position.do_move(mv, None);
-            let child = search_node(position, -beta, -alpha, depth - 1, keeper, &mut line);
-            position.undo_move(mv);
-            let ev = -child?;
+        position.do_move(mv, None);
+        let child = search_node(
+            position,
+            -beta,
+            -alpha,
+            depth - 1,
+            keeper,
+            &mut line,
+            pv.strip_prefix(&[mv]).unwrap_or_default(),
+        );
+        position.undo_move(mv);
+        let ev = -child?;
 
-            if ev > bestvalue {
-                bestvalue = ev;
+        if ev > bestvalue {
+            bestvalue = ev;
+        }
+        if ev > alpha {
+            alpha = ev;
+            if alpha < beta {
+                pline.moves[0] = mv;
+                pline.moves[1..=line.size].copy_from_slice(line.as_slice());
+                pline.size = line.size + 1;
             }
-            if ev > alpha {
-                alpha = ev;
-                if alpha < beta {
-                    unsafe {
-                        *pline.moves.get_unchecked_mut(0).as_mut_ptr() = mv;
-                    }
-                    pline.moves[1..line.size + 1].copy_from_slice(&line.moves[..line.size]);
-                    pline.size = line.size + 1;
-                }
-            }
-            if alpha >= beta {
-                break;
-            }
-        } else {
+        }
+        if alpha >= beta {
             break;
         }
     }
@@ -296,6 +300,7 @@ mod tests {
             1,
             &mut keeper,
             &mut Line::new(),
+            &[],
         );
         assert_eq!(result, None);
         assert_eq!(keeper.nodes, 256);

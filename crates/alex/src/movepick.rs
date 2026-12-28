@@ -21,6 +21,8 @@ pub struct MovePicker {
     cur: usize,
     moves: MoveList,
     stage: Stage,
+    pv: Option<Move>,
+    pv_pending: bool,
 }
 
 const PIECE_VALUES: [i32; PIECE_TYPE_NB] = [0, 100, 200, 800, 600, 400, 400, 400, 400, 800, 1200];
@@ -62,7 +64,14 @@ fn select_best(moves: &mut [ExtMove], cur: &mut usize) -> Option<Move> {
 
 impl MovePicker {
     pub fn new(position: &Position) -> Self {
+        Self::with_pv(position, None)
+    }
+
+    // The previous PV is valid only while the full path from the root matches.
+    pub(crate) fn with_pv(position: &Position, pv: Option<Move>) -> Self {
         MovePicker {
+            pv,
+            pv_pending: pv.is_some(),
             cur: 0,
             moves: MoveList::new(),
             stage: if position.checkers() != 0 {
@@ -78,10 +87,25 @@ impl MovePicker {
             cur: 0,
             moves: MoveList::new(),
             stage: Stage::QuietInit,
+            pv: None,
+            pv_pending: false,
         }
     }
 
     pub fn next_move(&mut self, position: &Position) -> Option<Move> {
+        if self.pv_pending {
+            self.pv_pending = false;
+            return self.pv;
+        }
+        while let Some(mv) = self.next_generated(position) {
+            if Some(mv) != self.pv {
+                return Some(mv);
+            }
+        }
+        None
+    }
+
+    fn next_generated(&mut self, position: &Position) -> Option<Move> {
         loop {
             match self.stage {
                 Stage::CapturesInit => {
@@ -141,5 +165,24 @@ impl MovePicker {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previous_pv_move_is_first_and_not_repeated() {
+        let position: Position = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0"
+            .parse()
+            .unwrap();
+        let mut picker = MovePicker::new(&position);
+        let mut expected: Vec<_> = std::iter::from_fn(|| picker.next_move(&position)).collect();
+        let preferred = expected.pop().unwrap();
+        let mut picker = MovePicker::with_pv(&position, Some(preferred));
+        assert_eq!(picker.next_move(&position), Some(preferred));
+        let rest: Vec<_> = std::iter::from_fn(|| picker.next_move(&position)).collect();
+        assert_eq!(rest, expected);
     }
 }
