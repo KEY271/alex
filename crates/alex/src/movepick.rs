@@ -3,7 +3,10 @@ use crate::movegen::GenType;
 use super::{
     movegen::MoveList,
     position::Position,
-    types::{get_capture, ExtMove, Move, Side, MAX_PLY, SIDE_NB},
+    types::{
+        get_capture, get_from, get_move_type, get_to, ExtMove, Move, MoveType, PieceType, Side,
+        MAX_PLY, PIECE_TYPE_NB, SIDE_NB, SQUARE_NB,
+    },
 };
 
 enum Stage {
@@ -24,11 +27,16 @@ pub struct MovePicker {
 
 use crate::see::VALUES as PIECE_VALUES;
 
-fn score_captures(moves: &mut [ExtMove]) {
+fn score_captures(moves: &mut [ExtMove], position: &Position, order: Option<&MoveOrdering>) {
     for ext_move in moves {
         let mv = ext_move.mv;
         let cap = get_capture(mv);
-        ext_move.score = PIECE_VALUES[cap as usize];
+        ext_move.score = PIECE_VALUES[cap as usize] * 16;
+        if cap != PieceType::None {
+            if let Some(order) = order {
+                ext_move.score += order.captures[capture_index(position, mv)];
+            }
+        }
     }
 }
 
@@ -39,7 +47,34 @@ fn history_index(side: Side, mv: Move) -> usize {
     side as usize * HISTORY_SIZE + (mv as usize & (HISTORY_SIZE - 1))
 }
 
+const HISTORY_MAX: i32 = 2048;
+const ACTIONS: usize = (MoveType::Supply as usize + 1) * SQUARE_NB;
+
+fn action(mv: Move) -> usize {
+    get_move_type(mv) as usize * SQUARE_NB + get_to(mv) as usize
+}
+
+fn capture_index(position: &Position, mv: Move) -> usize {
+    let attacker = if get_move_type(mv) == MoveType::Shoot {
+        PieceType::Arrow
+    } else {
+        position.grid[get_from(mv) as usize].pt()
+    };
+    ((position.side as usize * PIECE_TYPE_NB + attacker as usize) * SQUARE_NB + get_to(mv) as usize)
+        * PIECE_TYPE_NB
+        + get_capture(mv) as usize
+}
+
+// Gravity keeps frequently updated histories responsive to new evidence.
+fn update(score: &mut i32, bonus: i32) {
+    let bonus = bonus.clamp(-HISTORY_MAX, HISTORY_MAX);
+    *score += bonus - *score * bonus.abs() / HISTORY_MAX;
+}
+
 pub(crate) struct MoveOrdering {
+    previous: [Option<Move>; MAX_PLY],
+    continuations: Vec<i32>,
+    captures: Vec<i32>,
     history: Vec<i32>,
     killers: [[Option<Move>; 2]; MAX_PLY],
 }
@@ -47,14 +82,60 @@ pub(crate) struct MoveOrdering {
 impl MoveOrdering {
     pub(crate) fn new() -> Self {
         Self {
+            previous: [None; MAX_PLY],
+            continuations: vec![0; SIDE_NB * ACTIONS * ACTIONS],
+            captures: vec![0; SIDE_NB * PIECE_TYPE_NB * SQUARE_NB * PIECE_TYPE_NB],
             history: vec![0; SIDE_NB * HISTORY_SIZE],
             killers: [[None; 2]; MAX_PLY],
         }
     }
 
-    pub(crate) fn record_quiet_cutoff(&mut self, side: Side, ply: usize, depth: usize, mv: Move) {
-        let score = &mut self.history[history_index(side, mv)];
-        *score = score.saturating_add((depth * depth) as i32);
+    pub(crate) fn set_previous(&mut self, ply: usize, mv: Option<Move>) {
+        self.previous[ply] = mv;
+    }
+
+    fn continuation(&self, side: Side, ply: usize, mv: Move) -> Option<usize> {
+        let prev = self.previous[ply]?;
+        Some((side as usize * ACTIONS + action(prev)) * ACTIONS + action(mv))
+    }
+
+    pub(crate) fn quiet_score(&self, side: Side, ply: usize, mv: Move) -> i32 {
+        self.history[history_index(side, mv)]
+            + self
+                .continuation(side, ply, mv)
+                .map_or(0, |i| self.continuations[i])
+    }
+
+    fn update_quiet(&mut self, side: Side, ply: usize, mv: Move, bonus: i32) {
+        update(&mut self.history[history_index(side, mv)], bonus);
+        if let Some(i) = self.continuation(side, ply, mv) {
+            update(&mut self.continuations[i], bonus);
+        }
+    }
+
+    pub(crate) fn record_probe(
+        &mut self,
+        position: &Position,
+        ply: usize,
+        depth: usize,
+        mv: Move,
+        cutoff: bool,
+    ) {
+        let bonus = (depth * depth) as i32;
+        if get_capture(mv) != PieceType::None {
+            update(
+                &mut self.captures[capture_index(position, mv)],
+                if cutoff { bonus } else { -bonus },
+            );
+        } else if cutoff {
+            self.record_quiet_cutoff(position.side, ply, depth, mv);
+        } else {
+            self.update_quiet(position.side, ply, mv, -bonus);
+        }
+    }
+
+    fn record_quiet_cutoff(&mut self, side: Side, ply: usize, depth: usize, mv: Move) {
+        self.update_quiet(side, ply, mv, (depth * depth) as i32);
 
         let killers = &mut self.killers[ply];
         if killers[0] != Some(mv) {
@@ -64,7 +145,7 @@ impl MoveOrdering {
 
     fn order_quiets(&self, moves: &mut [ExtMove], side: Side, ply: usize) {
         for m in moves.iter_mut() {
-            m.score = self.history[history_index(side, m.mv)];
+            m.score = self.quiet_score(side, ply, m.mv);
         }
         moves.sort_by_key(|m| -m.score);
 
@@ -174,7 +255,11 @@ impl MovePicker {
             match self.stage {
                 Stage::CapturesInit => {
                     self.moves.generate(position, GenType::Captures);
-                    score_captures(self.moves.slice_mut(0));
+                    score_captures(
+                        self.moves.slice_mut(0),
+                        position,
+                        ordering.map(|(order, _)| order),
+                    );
                     self.stage = Stage::Captures;
                 }
                 Stage::Captures => {
@@ -200,7 +285,7 @@ impl MovePicker {
                     };
                     self.moves.generate(position, kind);
                     let moves = self.moves.slice_mut(0);
-                    score_captures(moves);
+                    score_captures(moves, position, ordering.map(|(order, _)| order));
                     // Keep generation order among equal victims and quiet evasions.
                     moves.sort_by_key(|m| -m.score);
                     self.stage = Stage::Ordered;
@@ -222,6 +307,33 @@ impl MovePicker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_history_depends_on_previous_action_and_side() {
+        let p: Position = "7k/8/8/8/8/2l5/8/1N5K b - 0 0".parse().unwrap();
+        let mut order = MoveOrdering::new();
+        let mv = p.read_move("B1A3".into()).unwrap();
+        order.set_previous(1, Some(p.read_move("C4C3".into()).unwrap()));
+        order.record_probe(&p, 1, 4, mv, true);
+        assert_eq!(order.quiet_score(p.side, 1, mv), 32);
+        assert_eq!(order.quiet_score(!p.side, 1, mv), 0);
+        assert_eq!(order.quiet_score(p.side, 2, mv), 16);
+        order.record_probe(&p, 1, 4, mv, false);
+        assert_eq!(order.quiet_score(p.side, 1, mv), 0);
+    }
+
+    #[test]
+    fn history_breaks_capture_ties() {
+        let p: Position = "7k/8/8/8/8/l1l5/8/1N5K b - 0 0".parse().unwrap();
+        let mut order = MoveOrdering::new();
+        for name in ["B1A3", "B1C3"] {
+            let mv = p.read_move(name.into()).unwrap();
+            order.record_probe(&p, 1, 4, mv, true);
+            let mut picker = MovePicker::new(&p);
+            assert_eq!(picker.next_ordered(&p, Some((&order, 1))), Some(mv));
+            order.record_probe(&p, 1, 4, mv, false);
+        }
+    }
 
     #[test]
     fn killers_are_distinct_local_to_the_ply_and_must_be_generated() {

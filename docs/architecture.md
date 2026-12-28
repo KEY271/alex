@@ -104,6 +104,7 @@ Changing only `grid` leaves the other representations inconsistent. When changin
 
 Each completed iteration supplies the preferred line and score for the next depth. A timeout unwinds all moves and preserves the last completed result.
 
+- **Move ordering.** Bounded history scores reward cutoffs and penalize unsuccessful zero-window probes outside check. Quiet scores include a continuation indexed by the previous and current move types and destinations. Capture scores combine victim value with side, attacker, target and victim history. A shot exposes an arrow.
 - **Aspiration windows.** Starting at depth four, the initial window extends 80 points on either side of the previous score. A fail-low or fail-high widens the corresponding side and retries the same depth. The widening increment doubles after each failure.
 - **Principal variation search (PVS).** The first legal move uses the current window. Later moves use a zero window between alpha and alpha + 1. A score strictly inside the original window triggers a search with that window to establish the score and continuation.
 - **Reverse futility pruning.** At a zero-window node with at most four plies left, a static score at least 220 points per remaining ply above beta returns beta. The engine first verifies that a legal move exists, since immobility loses even outside check.

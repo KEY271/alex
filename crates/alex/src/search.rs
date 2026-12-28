@@ -381,6 +381,7 @@ impl Node<'_> {
         line: &mut Line,
     ) -> Option<Value> {
         let Window { alpha, beta } = window;
+        context.ordering.set_previous(self.ply + 1, Some(mv));
         let child = Node {
             depth: self.depth - 1,
             ply: self.ply + 1,
@@ -574,12 +575,12 @@ fn search_node(
                 pline.size = line.size + 1;
             }
         }
+        if !in_check && (alpha >= beta || !pv_node) {
+            context
+                .ordering
+                .record_probe(position, ply, depth, mv, alpha >= beta);
+        }
         if alpha >= beta {
-            if position.checkers() == 0 && get_capture(mv) == PieceType::None {
-                context
-                    .ordering
-                    .record_quiet_cutoff(position.side, ply, depth, mv);
-            }
             break;
         }
     }
