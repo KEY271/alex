@@ -15,6 +15,7 @@ enum Bound {
 pub(crate) struct Entry {
     key: u64,
     history_key: u64,
+    pub(crate) visited: u64,
     pub(crate) mv: Move,
     value: Value,
     depth: u8,
@@ -41,11 +42,29 @@ impl Entry {
         Self {
             key,
             history_key,
+            visited: u64::MAX,
             depth: u8::try_from(depth).unwrap(),
             mv,
             value,
             bound,
         }
+    }
+
+    // Only scouts may reuse bounds across paths. The caller also propagates
+    // visited keys through table hits so that dependencies are transitive.
+    pub(crate) fn scout_cutoff(
+        self,
+        position: &crate::position::Position,
+        depth: usize,
+        alpha: Value,
+        beta: Value,
+    ) -> Option<(Value, bool)> {
+        let value = self.cutoff(self.history_key, depth, alpha, beta)?;
+        let changed = self.history_key != position.table_keys().1;
+        if changed && (beta != alpha + 1 || !position.history_disjoint(self.visited)) {
+            return None;
+        }
+        Some((value, changed))
     }
 
     pub(crate) fn cutoff(

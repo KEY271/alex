@@ -15,6 +15,10 @@ use crate::{
     zobrist,
 };
 
+pub(crate) fn history_bit(key: u64) -> u64 {
+    1 << (key >> 58)
+}
+
 /// Count of occupation.
 pub const OCC_NB: usize = 64;
 
@@ -174,6 +178,22 @@ impl Position {
     pub(crate) fn table_keys(&self) -> (u64, u64) {
         let state = self.states.last().unwrap();
         (state.key, state.history_key)
+    }
+
+    // Hash collisions in this filter can only prevent a transposition cutoff.
+    pub(crate) fn history_disjoint(&self, visited: u64) -> bool {
+        self.states[0].history_key == 0
+            && visited != u64::MAX
+            && self
+                .states
+                .iter()
+                .rev()
+                .skip(1)
+                .all(|state| visited & history_bit(state.key) == 0)
+    }
+
+    pub(crate) fn synthetic_history(&self) -> bool {
+        self.states[0].history_key != 0
     }
 
     /// Adjudicate the third occurrence, counting the initial position.
@@ -578,9 +598,9 @@ impl Position {
 
     /// A late step or drop can be skipped only if it cannot check or repeat.
     /// Other actions need the full board update (loads, shots and transfers).
-    pub(crate) fn can_skip_quiet(&self, mv: Move) -> bool {
+    pub(crate) fn skippable_key(&self, mv: Move) -> Option<u64> {
         if is_demise(mv) || get_capture(mv) != PieceType::None {
-            return false;
+            return None;
         }
         let state = self.states.last().unwrap();
         let to = get_to(mv);
@@ -605,34 +625,35 @@ impl Position {
                         ) & (1 << crown as usize)
                             != 0
                     {
-                        return false;
+                        return None;
                     }
                     if matches!(
                         piece.pt(),
                         PieceType::Heavy | PieceType::Archer1 | PieceType::Archer2
                     ) {
-                        return false;
+                        return None;
                     }
                 }
                 (piece.pt(), zobrist::piece(piece, from))
             }
             MoveType::Drop => (get_pt(mv), zobrist::drop_delta(self, get_pt(mv))),
-            _ => return false,
+            _ => return None,
         };
         if state.check_bb[pt as usize] & target != 0 {
-            return false;
+            return None;
         }
         let key = state.key
             ^ zobrist::turn_delta()
             ^ delta
             ^ zobrist::piece(pt.into_piece(self.side), to);
-        !self
+        (!self
             .states
             .iter()
             .rev()
             .skip(1)
             .step_by(2)
-            .any(|s| s.key == key)
+            .any(|s| s.key == key))
+        .then_some(key)
     }
 
     pub fn calculate_checkers(&self) -> Bitboard {

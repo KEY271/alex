@@ -22,6 +22,7 @@ pub struct SearchStats {
     pub lmr_researches: u64,
     pub tt_probes: u64,
     pub tt_hits: u64,
+    pub cross_history_cutoffs: u64,
     pub tt_cutoffs: u64,
     pub aspiration_attempts: u64,
     pub fail_low: u64,
@@ -37,6 +38,7 @@ pub struct Iteration {
 }
 
 struct TimeKeeper<'a> {
+    visited: u64,
     static_scores: [Option<Value>; MAX_PLY],
     stats: SearchStats,
     evaluations: EvalTable,
@@ -53,6 +55,7 @@ impl<'a> TimeKeeper<'a> {
     fn new(duration: Duration, evaluator: &'a Evaluator) -> Self {
         Self {
             evaluator,
+            visited: 0,
             static_scores: [None; MAX_PLY],
             stats: SearchStats::default(),
             evaluations: EvalTable::default(),
@@ -634,21 +637,44 @@ fn search_node(
     context: &mut SearchContext,
     pline: &mut Line,
 ) -> Option<Value> {
-    let Node { depth, ply, pv, .. } = node;
+    let Node { depth, ply, .. } = node;
     pline.size = 0;
     // Count the horizon node only once, in qsearch.
     if depth == 0 {
         return qsearch(position, alpha, beta, 0, ply, &mut context.timer);
     }
+    let parent = std::mem::replace(
+        &mut context.timer.visited,
+        crate::position::history_bit(position.table_keys().0),
+    );
+    let result = normal_search(position, alpha, beta, node, context, pline);
+    context.timer.visited |= parent;
+    result
+}
+
+fn normal_search(
+    position: &mut Position,
+    alpha: Value,
+    beta: Value,
+    node: Node<'_>,
+    context: &mut SearchContext,
+    pline: &mut Line,
+) -> Option<Value> {
+    let Node { depth, ply, pv, .. } = node;
     context.timer.visit_node(ply)?;
     if let Some(result) = position.search_repetition(ply) {
+        context.timer.visited = u64::MAX;
         return Some(result.score(position.side));
     }
     let (key, history_key) = position.table_keys();
     let hit = context.table.probe(key);
     context.timer.stats.tt_probes += 1;
     context.timer.stats.tt_hits += u64::from(hit.is_some());
-    if let Some(value) = hit.and_then(|entry| entry.cutoff(history_key, depth, alpha, beta)) {
+    if let Some((value, changed)) =
+        hit.and_then(|entry| entry.scout_cutoff(position, depth, alpha, beta))
+    {
+        context.timer.visited |= hit.unwrap().visited;
+        context.timer.stats.cross_history_cutoffs += u64::from(changed);
         context.timer.stats.tt_cutoffs += 1;
         return Some(value);
     }
@@ -686,8 +712,11 @@ fn search_node(
             }
         }
 
-        if quiets >= quiet_limit && bestvalue > -VALUE_WIN && position.can_skip_quiet(mv) {
-            continue;
+        if quiets >= quiet_limit && bestvalue > -VALUE_WIN {
+            if let Some(key) = position.skippable_key(mv) {
+                context.timer.visited |= crate::position::history_bit(key);
+                continue;
+            }
         }
         position.do_move(mv, None);
         let quiet = !in_check
@@ -702,6 +731,7 @@ fn search_node(
                 && bestvalue > -VALUE_WIN
                 && position.search_repetition(ply + 1).is_none()
             {
+                context.timer.visited |= crate::position::history_bit(position.table_keys().0);
                 position.undo_move(mv);
                 continue;
             }
@@ -749,15 +779,11 @@ fn search_node(
     }
 
     if let Some(mv) = best_move {
-        context.table.store(Entry::new(
-            key,
-            history_key,
-            depth,
-            mv,
-            bestvalue,
-            original_alpha,
-            beta,
-        ));
+        let mut entry = Entry::new(key, history_key, depth, mv, bestvalue, original_alpha, beta);
+        if !position.synthetic_history() {
+            entry.visited = context.timer.visited;
+        }
+        context.table.store(entry);
         Some(bestvalue)
     } else {
         Some(-VALUE_WIN)
@@ -776,7 +802,9 @@ fn qsearch(
         keeper.stats.qnodes += 1;
     }
     keeper.visit_node(base + ply)?;
+    keeper.visited |= crate::position::history_bit(position.table_keys().0);
     if let Some(result) = position.search_repetition(base + ply) {
+        keeper.visited = u64::MAX;
         return Some(result.score(position.side));
     }
     if ply >= MAX_PLY {
@@ -807,6 +835,7 @@ fn qsearch(
             && crate::see::losing_capture(position, mv)
             && position.search_repetition(base + ply + 1).is_none()
         {
+            keeper.visited |= crate::position::history_bit(position.table_keys().0);
             position.undo_move(mv);
             continue;
         }
@@ -1229,7 +1258,7 @@ mod tests {
             moves.generate(&p, GenType::Legal);
             let mut skipped = 0;
             for candidate in moves.slice(0) {
-                if p.can_skip_quiet(candidate.mv) {
+                if p.skippable_key(candidate.mv).is_some() {
                     skipped += 1;
                     p.do_move(candidate.mv, None);
                     assert!(!p.is_attacked(p.crown_sq(p.side), p.side));
@@ -1240,7 +1269,9 @@ mod tests {
         }
         let mut p: Position = KNIGHT.parse().unwrap();
         play(&mut p, &QUIET[..3]);
-        assert!(!p.can_skip_quiet(p.read_move(QUIET[3].into()).unwrap()));
+        assert!(p
+            .skippable_key(p.read_move(QUIET[3].into()).unwrap())
+            .is_none());
     }
 
     #[test]
@@ -1393,6 +1424,21 @@ mod tests {
             }
             assert_eq!(keeper.visit_node(1), None);
         }
+    }
+
+    #[test]
+    fn cross_history_bounds_guard_ancestors_repetitions_and_passes() {
+        let mut p: Position = START.parse().unwrap();
+        let ancestor = p.table_keys().0;
+        play(&mut p, &["A2A3", "A7A6"]);
+        let mut entry = Entry::new(p.table_keys().0, 0, 3, 1, 12, 10, 11);
+        assert!(entry.scout_cutoff(&p, 3, 10, 11).is_none());
+        entry.visited = crate::position::history_bit(ancestor);
+        assert!(entry.scout_cutoff(&p, 3, 10, 11).is_none());
+        entry.visited = 0;
+        assert_eq!(entry.scout_cutoff(&p, 3, 10, 11), Some((12, true)));
+        assert!(entry.scout_cutoff(&p, 3, 9, 11).is_none());
+        assert!(!p.null_position().history_disjoint(0));
     }
 
     #[test]
