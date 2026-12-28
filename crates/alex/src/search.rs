@@ -1125,6 +1125,21 @@ fn qsearch(
         return Some(0);
     }
 
+    // The opponent can stand pat after a non-checking capture. This gives
+    // a real upper bound for the mover even when the network values a
+    // capture far above its material gain. Avoid a table write in this case.
+    let stand_pat = if position.checkers() == 0 {
+        keeper.evaluate(position)
+    } else {
+        -VALUE_INF
+    };
+    if stand_pat >= beta {
+        if ply > 0 && beta == alpha + 1 {
+            keeper.stats.q_futility_prunes += 1;
+        }
+        return Some(stand_pat);
+    }
+
     // Only reuse selective bounds in other zero-window probes.
     let (key, history) = position.table_keys();
     let scout = beta == alpha + 1;
@@ -1139,7 +1154,14 @@ fn qsearch(
         }
     }
     let parent = std::mem::take(&mut keeper.visited);
-    let result = quiescence_moves(position, alpha, beta, ply, base, keeper);
+    let result = quiescence_moves(
+        position,
+        Window { alpha, beta },
+        stand_pat,
+        ply,
+        base,
+        keeper,
+    );
     if let Some(value) = result.filter(|_| scout) {
         let mut entry = Entry::new(key, history, 0, 0, value, alpha, beta);
         entry.visited = keeper.visited;
@@ -1159,23 +1181,14 @@ fn qsearch(
 
 fn quiescence_moves(
     position: &mut Position,
-    alpha: Value,
-    beta: Value,
+    window: Window,
+    mut best: Value,
     ply: usize,
     base: usize,
     keeper: &mut TimeKeeper,
 ) -> Option<Value> {
-    // In check we must search evasions, even if the static score exceeds beta.
+    let Window { alpha, beta } = window;
     let in_check = position.checkers() != 0;
-    let mut best = if in_check {
-        -VALUE_INF
-    } else {
-        keeper.evaluate(position)
-    };
-    if best >= beta {
-        return Some(best);
-    }
-    let stand_pat = best;
     let mut alpha = alpha.max(best);
     let mut picker = MovePicker::qsearch();
     while let Some(mv) = picker.next_move(position) {
@@ -1189,19 +1202,13 @@ fn quiescence_moves(
             && position.checkers() == 0
             && alpha > -VALUE_WIN
             && beta < VALUE_WIN
+            && crate::see::losing_capture(position, mv)
+            && position.search_repetition(base + ply + 1).is_none()
         {
-            // Capturing changes both board material and the hand.
-            let gain = 2 * crate::see::VALUES[get_capture(mv) as usize];
-            let futile = i32::from(stand_pat) + gain + 240 <= i32::from(alpha);
-            if (futile || crate::see::losing_capture(position, mv))
-                && position.search_repetition(base + ply + 1).is_none()
-            {
-                keeper.stats.q_futility_prunes += u64::from(futile);
-                keeper.stats.q_see_prunes += u64::from(!futile);
-                keeper.visited |= crate::position::history_bit(position.table_keys().0);
-                position.undo_move(mv);
-                continue;
-            }
+            keeper.stats.q_see_prunes += 1;
+            keeper.visited |= crate::position::history_bit(position.table_keys().0);
+            position.undo_move(mv);
+            continue;
         }
         let child = qsearch(position, -beta, -alpha, ply + 1, base, keeper);
         position.undo_move(mv);
@@ -1826,7 +1833,25 @@ mod tests {
     }
 
     #[test]
-    fn quiescence_bounds_and_capture_margins_only_apply_to_scouts() {
+    fn scouts_keep_captures_with_large_neural_gains() {
+        // In this game B8C6 takes heavy infantry. Its value after the reply
+        // exceeds the old material-based ceiling of 400 + 240.
+        let mut p: Position = "bng1pgnb/ll2hhll/2H5/3h4/8/1L4L1/L2HHH1L/BNGPKGNB w H 0 1"
+            .parse()
+            .unwrap();
+        let original = p.to_string();
+        let mut timer = TimeKeeper::new(Duration::MAX, &HYBRID);
+        let stand = timer.evaluate(&p);
+        let alpha = stand + 640;
+        let exact = qsearch(&mut p, -VALUE_INF, VALUE_INF, 0, 0, &mut timer).unwrap();
+        assert!(exact > alpha);
+        let score = qsearch(&mut p, alpha, alpha + 1, 0, 0, &mut timer).unwrap();
+        assert!(score > alpha, "stand {stand}, exact {exact}, scout {score}");
+        assert_eq!(p.to_string(), original);
+    }
+
+    #[test]
+    fn quiescence_counts_stand_pat_cutoffs_and_reuses_scout_bounds() {
         let mut p: Position = "7k/8/8/8/8/2l5/8/1N5K b - 0 0".parse().unwrap();
         let mut timer = TimeKeeper::new(Duration::MAX, &DEFAULT);
         let a = eval(&p) + 1000;
