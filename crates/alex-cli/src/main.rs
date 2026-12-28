@@ -149,7 +149,12 @@ fn main() {
                             if stats {
                                 println!(
                                     "info stats {}",
-                                    serde_json::json!({"iterations":info.iterations,"stats":info.stats,"nodes":info.nodes})
+                                    serde_json::json!({
+                                        "iterations": info.iterations,
+                                        "stats": info.stats,
+                                        "nodes": info.nodes,
+                                        "rates": info.rates(),
+                                    })
                                 );
                             }
                             println!(
@@ -190,6 +195,15 @@ mod tests {
             panic!("Incomplete position command: {input}");
         };
         replay(&mfen, &moves)
+    }
+
+    #[test]
+    fn statistics_are_opt_in() {
+        assert!(matches!(command("go 5"), Ok(("", Command::Go(5.0, false)))));
+        assert!(matches!(
+            command("go 0.5 stats"),
+            Ok(("", Command::Go(0.5, true)))
+        ));
     }
 
     #[test]

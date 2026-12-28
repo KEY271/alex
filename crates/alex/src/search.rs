@@ -41,6 +41,34 @@ pub struct SearchStats {
     pub fail_high: u64,
 }
 
+/// Fractions in [0, 1]. None means no eligible sample was observed.
+#[derive(Default, Debug, serde::Serialize)]
+pub struct SearchRates {
+    pub first_move_cutoff_share: Option<f64>,
+    pub lmr_research_rate: Option<f64>,
+    pub tt_hit_rate: Option<f64>,
+    pub tt_cutoff_rate: Option<f64>,
+    pub qtt_cutoff_rate: Option<f64>,
+    pub quiescence_share: Option<f64>,
+    pub aspiration_failure_rate: Option<f64>,
+}
+
+impl SearchInfo {
+    pub fn rates(&self) -> SearchRates {
+        let ratio = |a: u64, b: u64| (b != 0).then(|| a as f64 / b as f64);
+        let s = &self.stats;
+        SearchRates {
+            first_move_cutoff_share: ratio(s.first_move_cutoffs, s.beta_cutoffs),
+            lmr_research_rate: ratio(s.lmr_researches, s.lmr_probes),
+            tt_hit_rate: ratio(s.tt_hits, s.tt_probes),
+            tt_cutoff_rate: ratio(s.tt_cutoffs, s.tt_probes),
+            qtt_cutoff_rate: ratio(s.qtt_cutoffs, s.qtt_probes),
+            quiescence_share: ratio(s.qnodes, self.nodes),
+            aspiration_failure_rate: ratio(s.fail_low + s.fail_high, s.aspiration_attempts),
+        }
+    }
+}
+
 #[derive(Debug, serde::Serialize)]
 pub struct Iteration {
     pub depth: usize,
@@ -1866,7 +1894,14 @@ mod tests {
     #[test]
     fn counters_include_interrupted_work_but_iterations_only_include_completed_depths() {
         let mut p: Position = START.parse().unwrap();
+        let small = search_nodes(&mut p, 20, &HYBRID).unwrap();
+        assert_eq!(small.rates().aspiration_failure_rate, None);
+        assert_eq!(small.rates().lmr_research_rate, None);
         let info = search_nodes(&mut p, 10000, &HYBRID).unwrap();
+        assert_eq!(
+            info.rates().quiescence_share,
+            Some(info.stats.qnodes as f64 / info.nodes as f64)
+        );
         let mut total = 0;
         for (index, it) in info.iterations.iter().enumerate() {
             total += it.nodes;

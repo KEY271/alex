@@ -220,6 +220,7 @@ pub struct Go {
 
 #[derive(Serialize)]
 pub struct Bestmove {
+    rates: alex::search::SearchRates,
     stats: alex::search::SearchStats,
     iterations: Vec<alex::search::Iteration>,
     mfen: String,
@@ -272,6 +273,7 @@ pub async fn post_bestmove(
         }
     }
     let mut best = Bestmove {
+        rates: Default::default(),
         stats: Default::default(),
         iterations: vec![],
         mfen: "resign".into(),
@@ -287,6 +289,7 @@ pub async fn post_bestmove(
     };
     if let Some(info) = info {
         best.mfen = move_to_mfen(info.mv, side);
+        best.rates = info.rates();
         best.stats = info.stats;
         best.iterations = info.iterations;
         best.depth = info.depth;
@@ -440,6 +443,12 @@ mod tests {
         let result = analyze(None).await.unwrap();
         let mut game = state.lock().unwrap();
         assert!(result.depth > 0);
+        assert_eq!(result.iterations.len(), result.depth);
+        assert!(result.stats.qnodes > 0);
+        assert_eq!(
+            result.rates.quiescence_share,
+            Some(result.stats.qnodes as f64 / result.nodes as f64)
+        );
         assert_eq!(game.revision, first.revision);
         assert_eq!(
             game.seek(0).unwrap().evaluations[1].search_value,

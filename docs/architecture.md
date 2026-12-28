@@ -151,7 +151,7 @@ The current engine reports `nodes: 16`, `nodes: 256`, and `nodes: 4918` from the
 
 ### Search diagnostics
 
-Use `position startpos moves` followed by `go 5 stats` in the CLI. The optional `info stats` line contains JSON. The best-move API exposes the same `iterations`, `nodes` and `stats` fields. Each completed iteration records depth, selective depth, nodes spent at that depth (including retries) and cumulative nodes. The aggregate counters include interrupted work. Use the following ratios when the denominator is nonzero.
+Use `position startpos moves` followed by `go 5 stats` in the CLI. The optional `info stats` line contains JSON. The best-move API exposes the same `iterations`, `nodes`, `rates` and `stats` fields. Rates are fractions from zero to one or `null` when the denominator is zero. Each completed iteration records depth, selective depth, nodes spent at that depth (including retries) and cumulative nodes. The aggregate counters include interrupted work. Use the following ratios when the denominator is nonzero.
 
 | Metric | Numerator | Denominator |
 |---|---|---|
@@ -159,6 +159,7 @@ Use `position startpos moves` followed by `go 5 stats` in the CLI. The optional 
 | Reduced probes requiring verification | lmr_researches | lmr_probes |
 | Normal table hit rate | tt_hits | tt_probes |
 | Normal table cutoff rate | tt_cutoffs | tt_probes |
+| Quiescence table cutoff rate | qtt_cutoffs | qtt_probes |
 | Quiescence share | qnodes | nodes |
 | Failed aspiration attempts | fail_low + fail_high | aspiration_attempts |
 
