@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import struct
+import time
 from pathlib import Path
 
 import numpy as np
@@ -59,7 +60,7 @@ class Network(nn.Module):
             for t in tensors:
                 if not torch.isfinite(t).all():
                     raise ValueError("Non-finite parameter")
-                f.write(t.numpy().astype("<f4").tobytes())
+                f.write(t.cpu().numpy().astype("<f4").tobytes())
 
 
 def load(path):
@@ -103,7 +104,11 @@ def evaluate(net, x, ids):
 def train(args):
     torch.manual_seed(args.seed)
     torch.set_num_threads(args.threads)
-    x, (valid, result, score, _, static, limit) = load(args.dataset)
+    device = torch.device(args.device)
+    x, stats = load(args.dataset)
+    x = x.to(device)
+    valid, result, score, _, static, limit = stats.to(device)
+    print(f"Device {device}, batch size {args.batch_size}", flush=True)
     train = torch.where(valid == 0)[0]
     val = torch.where(valid == 1)[0]
     test_result = torch.where((valid == 1) & (limit == 0))[0]
@@ -114,7 +119,7 @@ def train(args):
     temperature = args.temperature
     teacher = torch.sigmoid(score / temperature)
     y = torch.where(limit.bool(), teacher, torch.lerp(result, teacher, args.mix))
-    net = Network()
+    net = Network().to(device)
     opt = torch.optim.AdamW([
         {"params": [net.feature], "lr": args.feature_lr},
         {"params": [net.common, net.bias, *net.layers.parameters()], "lr": 0.002}
@@ -122,11 +127,12 @@ def train(args):
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(opt, args.epochs, eta_min=0.00005)
     best, best_epoch = math.inf, 0
     for epoch in range(1, args.epochs + 1):
-        for idx in train[torch.randperm(len(train))].split(BATCH):
+        start = time.perf_counter()
+        for idx in train[torch.randperm(len(train), device=device)].split(args.batch_size):
             opt.zero_grad(set_to_none=True)
             inputs = x[idx]
             if args.mirror:
-                flip = torch.rand(len(idx), 1, 1) < 0.5
+                flip = torch.rand(len(idx), 1, 1, device=device) < 0.5
                 inputs = torch.where(flip, mirror_files(inputs), inputs)
             loss = F.binary_cross_entropy_with_logits(net(inputs), y[idx])
             loss.backward()
@@ -136,7 +142,8 @@ def train(args):
         ce = F.binary_cross_entropy_with_logits(pred, y[val]).item()
         if not math.isfinite(ce):
             raise ValueError("Non-finite validation loss")
-        print(f"epoch {epoch:2}  validation CE {ce:.7f}", flush=True)
+        elapsed = time.perf_counter() - start
+        print(f"epoch {epoch:2}  validation CE {ce:.7f}  {elapsed:.3f}s", flush=True)
         if ce < best:
             best = ce
             best_epoch = epoch
@@ -147,7 +154,7 @@ def train(args):
     net.export(args.output, temperature)
     print(f"Selected epoch {best_epoch}, blended validation CE {best:.7f}")
     for name, pred in [("baseline", static / temperature), ("teacher", score / temperature),
-                       ("network", evaluate(net, x, torch.arange(len(x))))]:
+                       ("network", evaluate(net, x, torch.arange(len(x), device=device)))]:
         ce = F.binary_cross_entropy_with_logits(pred[test_result], result[test_result])
         mse = F.mse_loss(pred[test_result].sigmoid(), result[test_result])
         blended = F.binary_cross_entropy_with_logits(pred[val], y[val])
@@ -155,15 +162,18 @@ def train(args):
     if args.check:
         ids = val[::max(1, len(val) // 256)][:256]
         with args.check.open("w") as out:
-            for pair, value in zip(x[ids].tolist(), evaluate(net, x, ids) * temperature):
+            for pair, value in zip(x[ids].tolist(), (evaluate(net, x, ids) * temperature).tolist()):
                 inputs = [[i for i in view if i != INPUTS] for view in pair]
-                print(json.dumps([*inputs, value.item()]), file=out)
+                print(json.dumps([*inputs, value]), file=out)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu",
+                        help="Use cuda for ROCm and NVIDIA GPUs")
+    parser.add_argument("--batch-size", type=int, default=BATCH)
     parser.add_argument("--epochs", type=int, default=24)
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--seed", type=int, default=42)
@@ -173,7 +183,7 @@ if __name__ == "__main__":
     parser.add_argument("--feature-lr", type=float, default=0.0008)
     parser.add_argument("--check", type=Path, help="Save reference predictions for Rust")
     args = parser.parse_args()
-    if (args.epochs < 1 or args.threads < 1 or not 0 <= args.mix <= 1
+    if (args.batch_size < 1 or args.epochs < 1 or args.threads < 1 or not 0 <= args.mix <= 1
             or not 0 < args.temperature < math.inf or not 0 < args.feature_lr < math.inf):
         parser.error("Invalid training parameters")
     train(args)

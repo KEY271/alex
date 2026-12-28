@@ -31,6 +31,20 @@ class TrainingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load(path)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "GPU required")
+    def test_gpu_matches_cpu_and_exports_the_same_weights(self):
+        model = Network()
+        x = torch.tensor([[[7, 1280, INPUTS], [1264, 1312, INPUTS]]], dtype=torch.int32)
+        expected = model(x).detach()
+        with tempfile.TemporaryDirectory() as tmp:
+            cpu = Path(tmp) / "cpu.nnue"
+            gpu = Path(tmp) / "gpu.nnue"
+            model.export(cpu, 2804.173)
+            model.to("cuda")
+            torch.testing.assert_close(model(x.to("cuda")).cpu(), expected)
+            model.export(gpu, 2804.173)
+            self.assertEqual(cpu.read_bytes(), gpu.read_bytes())
+
     def test_padding_does_not_affect_score(self):
         model = Network()
         x = torch.tensor([[[7, 1280], [1264, 1312]]])

@@ -1,10 +1,53 @@
 # NNUE experiments
 
-The trainer supports two experimental networks, [stage 1](../training/nnue/stage1.nnue) and [stage 2](../training/nnue/stage2.nnue). The regular CLI and GUI continue to use the original evaluation. Loading a network in Rust only requires the engine crate.
+The trainer supports three experimental networks, [stage 1](../training/nnue/stage1.nnue), [stage 2](../training/nnue/stage2.nnue) and [stage 3](../training/nnue/stage3.nnue). The regular CLI and GUI continue to use the original evaluation. Loading a network in Rust only requires the engine crate.
 
-## Reproduce the runs
+## Stage 3 with threefold repetition
 
-The recorded experiments used fourfold repetition with no penalty for perpetual check. New games use the [threefold rule](rules.md#end-of-the-game), so regenerate the pilot games for a new run under the current rules.
+The desktop run used a Ryzen 7 5700X for generation, labeling and matches, and a Radeon RX 9060 XT 16 GB for training under WSL2. The training environment used Python 3.12.15, NumPy 2.5.5 and PyTorch 2.16.0+rocm10.2. Select `--device cuda` for ROCm or NVIDIA, or omit it for CPU training. The training tensors reside on the selected device. The exported network still runs on the CPU. The default training batch size is 2,048 and can be changed with `--batch-size`.
+
+Run from the repository root with a fresh output directory. The desktop run split generation and labeling into 20 consecutive batches of 500 games. These commands use the same seeds in one batch. GPU reductions and random sampling may produce different weights on another run.
+
+```sh
+cargo build --release --locked -p alex-trainer
+trainer=target/release/alex-trainer
+out=target/stage3
+mkdir -p "$out"
+"$trainer" generate 10000 5000 100000 16 > "$out/games.jsonl"
+"$trainer" label "$out/games.jsonl" 20000 16 > "$out/rows.jsonl"
+python training/nnue/train.py "$out/rows.jsonl" "$out/stage3.nnue" \
+    --device cuda --mirror --feature-lr 0.00015 --check "$out/stage3.ref"
+"$trainer" check "$out/stage3.nnue" "$out/stage3.ref"
+"$trainer" arena 250 5000 120000 16 "$out/stage3.nnue" > "$out/classical.arena.jsonl"
+"$trainer" arena 250 5000 120000 16 "$out/stage3.nnue" training/nnue/stage2.nnue > "$out/stage2.arena.jsonl"
+python training/report.py "$out/classical.arena.jsonl"
+python training/report.py "$out/stage2.arena.jsonl"
+```
+
+### Stage 3 results
+
+Self-play and labeling took about 20 minutes. Black won 4,288 games and White won 4,000. One game ended in a perpetual-check loss, 122 in drawn repetitions and 1,590 at the move limit. The engine fell back to static evaluation on 32,477 of 1,837,681 searched moves. The labeler excluded 6,441 forced results and 1,919 incomplete searches.
+
+Training used 700,555 positions and validation used 175,484, including 130,010 with known results. Mean teacher depth was 2.783. Six epochs took 5.44 seconds excluding loading, export and final evaluation. Validation loss reached its minimum at epoch 1. All 256 reference predictions passed the Rust check with a maximum absolute error of 0.001953125.
+
+| Validation metric | Classical | Teacher | Stage 3 |
+|---|---:|---:|---:|
+| Blended cross-entropy | 0.619399 | 0.616440 | 0.615317 |
+| Outcome cross-entropy | 0.596045 | 0.590496 | 0.569366 |
+| Outcome MSE | 0.204476 | 0.202147 | 0.193679 |
+
+Both matches used the threefold rule and the same 250 opening pairs, reversing colors at 5,000 nodes per move. Scores count a draw as half a point. The intervals use the standard error across pairs.
+
+| Opponent | Stage 3 W / D / L | Score | Approximate 95% interval |
+|---|---:|---:|---:|
+| Classical | 360 / 94 / 46 | 81.4% | 78.57–84.23% |
+| Stage 2 | 114 / 284 / 102 | 51.2% | 48.37–54.03% |
+
+The direct comparison is inconclusive. Of the 284 draws against Stage 2, 271 reached the 300-ply limit and 13 repeated. Against classical evaluation, 90 reached the limit and four repeated. The historical Stage 2 matches used different seeds and repetition rules, so their scores against classical evaluation are not directly comparable.
+
+## Reproduce the first two runs
+
+The first two experiments used fourfold repetition with no penalty for perpetual check. New games use the [threefold rule](rules.md#end-of-the-game), so regenerate the pilot games for a new run under the current rules.
 
 Run these commands from the repository root. Training uses CPU PyTorch and NumPy. These runs used PyTorch 2.16.0 and NumPy 2.5.3 on arm64 macOS. Use separate seeds for training and evaluation. Keep intermediate data outside version control. Cleaning the Cargo target directory removes the generated data.
 
