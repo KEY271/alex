@@ -3,9 +3,9 @@ use std::time::{Duration, Instant};
 use super::{
     eval::{eval, initialize},
     movegen::{GenType, MoveList},
-    movepick::MovePicker,
+    movepick::{MoveOrdering, MovePicker},
     position::Position,
-    types::{Move, Value, MAX_PLY, VALUE_INF, VALUE_WIN},
+    types::{get_capture, Move, PieceType, Value, MAX_PLY, VALUE_INF, VALUE_WIN},
 };
 
 struct TimeKeeper {
@@ -36,6 +36,22 @@ impl TimeKeeper {
     }
 }
 
+struct SearchContext {
+    timer: TimeKeeper,
+    ordering: MoveOrdering,
+    root_depth: usize,
+}
+
+impl SearchContext {
+    fn new(duration: Duration) -> Self {
+        Self {
+            ordering: MoveOrdering::new(),
+            timer: TimeKeeper::new(duration),
+            root_depth: 0,
+        }
+    }
+}
+
 pub struct SearchInfo {
     pub mv: Move,
     pub depth: usize,
@@ -51,14 +67,15 @@ pub fn search(position: &mut Position, time: f64) -> Option<SearchInfo> {
     }
     // One-time evaluation table construction is not part of the thinking time.
     initialize();
-    let mut keeper = TimeKeeper::new(Duration::try_from_secs_f64(time).ok()?);
+    let mut context = SearchContext::new(Duration::try_from_secs_f64(time).ok()?);
     let mut pv = Vec::new();
     let mut result = None;
     for depth in 1..=MAX_MOVE {
-        let Some(lines) = search_root(&moves, position, depth, &mut keeper, &pv) else {
+        context.root_depth = depth;
+        let Some(lines) = search_root(&moves, position, &mut context, &pv) else {
             break;
         };
-        if keeper.expired() {
+        if context.timer.expired() {
             break;
         }
 
@@ -109,14 +126,13 @@ impl Line {
 fn search_root(
     moves: &MoveList,
     position: &mut Position,
-    depth: usize,
-    keeper: &mut TimeKeeper,
+    context: &mut SearchContext,
     pv: &[Move],
 ) -> Option<Vec<(Move, Value, Line)>> {
     let mut vec = Vec::with_capacity(moves.size);
     let mut alpha = -VALUE_INF;
     for i in 0..moves.size {
-        if keeper.expired() {
+        if context.timer.expired() {
             return None;
         }
         let mut line = Line::new();
@@ -126,8 +142,8 @@ fn search_root(
             position,
             -VALUE_INF,
             -alpha,
-            depth - 1,
-            keeper,
+            context.root_depth - 1,
+            context,
             &mut line,
             pv.strip_prefix(&[mv]).unwrap_or_default(),
         );
@@ -147,16 +163,17 @@ fn search_node(
     alpha: Value,
     beta: Value,
     depth: usize,
-    keeper: &mut TimeKeeper,
+    context: &mut SearchContext,
     pline: &mut Line,
     pv: &[Move],
 ) -> Option<Value> {
     pline.size = 0;
     // Count the horizon node only once, in qsearch.
     if depth == 0 {
-        return qsearch(position, alpha, beta, 0, keeper);
+        return qsearch(position, alpha, beta, 0, &mut context.timer);
     }
-    keeper.visit_node()?;
+    context.timer.visit_node()?;
+    let ply = context.root_depth - depth;
 
     let mut line = Line::new();
 
@@ -165,7 +182,7 @@ fn search_node(
 
     let mut picker = MovePicker::with_pv(position, pv.first().copied());
     let mut move_count = 0;
-    while let Some(mv) = picker.next_move(position) {
+    while let Some(mv) = picker.next_ordered(position, Some((&context.ordering, ply))) {
         if !position.is_legal(mv) {
             continue;
         }
@@ -177,7 +194,7 @@ fn search_node(
             -beta,
             -alpha,
             depth - 1,
-            keeper,
+            context,
             &mut line,
             pv.strip_prefix(&[mv]).unwrap_or_default(),
         );
@@ -196,6 +213,9 @@ fn search_node(
             }
         }
         if alpha >= beta {
+            if position.checkers() == 0 && get_capture(mv) == PieceType::None {
+                context.ordering.record_quiet_cutoff(ply, mv);
+            }
             break;
         }
     }
@@ -291,19 +311,20 @@ mod tests {
             .parse()
             .unwrap();
         let original = position.clone();
-        let mut keeper = TimeKeeper::new(Duration::ZERO);
-        keeper.nodes = 254;
+        let mut context = SearchContext::new(Duration::ZERO);
+        context.root_depth = 2;
+        context.timer.nodes = 254;
         let result = search_node(
             &mut position,
             -VALUE_INF,
             VALUE_INF,
             1,
-            &mut keeper,
+            &mut context,
             &mut Line::new(),
             &[],
         );
         assert_eq!(result, None);
-        assert_eq!(keeper.nodes, 256);
+        assert_eq!(context.timer.nodes, 256);
         assert!(position == original);
     }
 }

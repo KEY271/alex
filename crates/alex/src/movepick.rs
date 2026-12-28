@@ -3,7 +3,7 @@ use crate::movegen::GenType;
 use super::{
     movegen::MoveList,
     position::Position,
-    types::{get_capture, ExtMove, Move, PIECE_TYPE_NB},
+    types::{get_capture, ExtMove, Move, MAX_PLY, PIECE_TYPE_NB},
 };
 
 enum Stage {
@@ -32,9 +32,31 @@ fn score_captures(moves: &mut [ExtMove]) {
     }
 }
 
-fn score_noncaptures(moves: &mut [ExtMove]) {
-    for ext_move in moves {
-        ext_move.score = 0;
+pub(crate) struct MoveOrdering {
+    killers: [[Option<Move>; 2]; MAX_PLY],
+}
+
+impl MoveOrdering {
+    pub(crate) fn new() -> Self {
+        Self {
+            killers: [[None; 2]; MAX_PLY],
+        }
+    }
+
+    pub(crate) fn record_quiet_cutoff(&mut self, ply: usize, mv: Move) {
+        let killers = &mut self.killers[ply];
+        if killers[0] != Some(mv) {
+            *killers = [Some(mv), killers[0]];
+        }
+    }
+
+    fn order_quiets(&self, moves: &mut [ExtMove], ply: usize) {
+        // Promote only killers generated in this position, most recent first.
+        for &killer in self.killers[ply].iter().rev().flatten() {
+            if let Some(index) = moves.iter().position(|m| m.mv == killer) {
+                moves[..=index].rotate_right(1);
+            }
+        }
     }
 }
 
@@ -90,11 +112,19 @@ impl MovePicker {
     }
 
     pub fn next_move(&mut self, position: &Position) -> Option<Move> {
+        self.next_ordered(position, None)
+    }
+
+    pub(crate) fn next_ordered(
+        &mut self,
+        position: &Position,
+        ordering: Option<(&MoveOrdering, usize)>,
+    ) -> Option<Move> {
         if self.pv_pending {
             self.pv_pending = false;
             return self.pv;
         }
-        while let Some(mv) = self.next_generated(position) {
+        while let Some(mv) = self.next_generated(position, ordering) {
             if Some(mv) != self.pv {
                 return Some(mv);
             }
@@ -102,7 +132,11 @@ impl MovePicker {
         None
     }
 
-    fn next_generated(&mut self, position: &Position) -> Option<Move> {
+    fn next_generated(
+        &mut self,
+        position: &Position,
+        ordering: Option<(&MoveOrdering, usize)>,
+    ) -> Option<Move> {
         loop {
             match self.stage {
                 Stage::CapturesInit => {
@@ -120,7 +154,9 @@ impl MovePicker {
                 Stage::NonCapturesInit => {
                     self.moves.size = 0;
                     self.moves.generate(position, GenType::NonCaptures);
-                    score_noncaptures(self.moves.slice_mut(0));
+                    if let Some((ordering, ply)) = ordering {
+                        ordering.order_quiets(self.moves.slice_mut(0), ply);
+                    }
                     self.stage = Stage::Ordered;
                 }
                 Stage::TacticalInit => {
@@ -153,6 +189,22 @@ impl MovePicker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn killers_are_distinct_local_to_the_ply_and_must_be_generated() {
+        let mut order = MoveOrdering::new();
+        let mut moves = [1, 2, 3].map(|mv| ExtMove { mv, score: 0 });
+        for mv in [1, 3, 2, 2] {
+            order.record_quiet_cutoff(1, mv);
+        }
+        order.order_quiets(&mut moves, 2);
+        assert_eq!(moves.each_ref().map(|m| m.mv), [1, 2, 3]);
+        order.order_quiets(&mut moves, 1);
+        assert_eq!(moves.each_ref().map(|m| m.mv), [2, 3, 1]);
+        order.record_quiet_cutoff(1, 4);
+        order.order_quiets(&mut moves, 1);
+        assert_eq!(moves.each_ref().map(|m| m.mv), [2, 3, 1]);
+    }
 
     fn assert_capture_order(position: &Position, mut picker: MovePicker) {
         let values: Vec<_> = std::iter::from_fn(|| picker.next_move(position))
