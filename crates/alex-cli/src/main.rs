@@ -1,6 +1,10 @@
 use std::str::FromStr;
 
-use alex::{position::Position, search::search, types::move_to_mfen};
+use alex::{
+    position::{Position, Repetition},
+    search::search,
+    types::move_to_mfen,
+};
 use nom::{
     branch::alt,
     bytes::complete::{is_a, tag},
@@ -105,6 +109,10 @@ fn main() {
                 Command::Position(mfen, moves) => {
                     let mut temp = Position::from_str(&mfen).unwrap();
                     for m in moves {
+                        if temp.repetition().is_some() {
+                            println!("info string game ended by repetition");
+                            break;
+                        }
                         let mv = temp.read_move(m.clone()).unwrap();
                         if temp.is_pseudo_legal(mv) {
                             temp.do_move(mv, None);
@@ -117,6 +125,17 @@ fn main() {
                 }
                 Command::Go(time) => {
                     if let Some(position) = &mut position {
+                        if let Some(result) = position.repetition() {
+                            let outcome = match result {
+                                Repetition::Draw => "draw",
+                                Repetition::PerpetualCheck { loser } if loser == position.side => {
+                                    "resign"
+                                }
+                                Repetition::PerpetualCheck { .. } => "win",
+                            };
+                            println!("bestmove {outcome}");
+                            continue;
+                        }
                         let mv = search(position, time);
                         if let Some(info) = mv {
                             println!(

@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use alex::{
     movegen::{GenType, MoveList},
-    position::Position,
+    position::{Position, Repetition},
     search::search,
     types::{move_to_mfen, Move, PieceType, Side, Square, Value, MOVE_DEMISE},
 };
@@ -43,6 +43,7 @@ pub struct Snapshot {
     revision: u64,
     legal: Vec<String>,
     check: bool,
+    repetition: Option<&'static str>,
 }
 
 fn notation(mv: Move, side: Side) -> String {
@@ -66,6 +67,9 @@ impl Game {
 
     fn legal(&self) -> Vec<(String, Move)> {
         let p = &self.position;
+        if p.repetition().is_some() {
+            return Vec::new();
+        }
         let mut list = MoveList::new();
         list.generate(p, GenType::Legal);
         let mut moves = Vec::new();
@@ -100,6 +104,11 @@ impl Game {
             revision: self.revision,
             legal: self.legal().into_iter().map(|(name, _)| name).collect(),
             check: self.position.checkers() != 0,
+            repetition: self.position.repetition().map(|result| match result {
+                Repetition::Draw => "千日手で引き分け",
+                Repetition::PerpetualCheck { loser: Side::Black } => "連続王手の千日手で先手の負け",
+                Repetition::PerpetualCheck { loser: Side::White } => "連続王手の千日手で後手の負け",
+            }),
         })
     }
 
@@ -237,6 +246,9 @@ pub async fn post_bestmove(
         };
         (position, game.revision)
     };
+    if position.repetition().is_some() {
+        return Err((StatusCode::BAD_REQUEST, "千日手で終局しています。"));
+    }
     let side = position.side;
     let info = tokio::task::spawn_blocking(move || search(&mut position, go.time))
         .await
@@ -280,6 +292,25 @@ pub async fn post_bestmove(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repetition_stops_play_until_the_record_is_rewound() {
+        let mut game = Game::default();
+        for _ in 0..2 {
+            for mv in ["B1A3", "B8A6", "A3B1", "A6B8"] {
+                assert!(game.snapshot().repetition.is_none());
+                game.play(mv).unwrap();
+            }
+        }
+        let end = game.snapshot();
+        assert_eq!(end.repetition, Some("千日手で引き分け"));
+        assert!(end.legal.is_empty());
+        assert!(game.play("B1A3").is_err());
+        assert!(game.seek(7).unwrap().repetition.is_none());
+        assert_eq!(game.seek(8).unwrap().repetition, end.repetition);
+        game.seek(7).unwrap();
+        assert!(game.play("G7G6").unwrap().repetition.is_none());
+    }
 
     #[test]
     fn seek_and_replace_continuation() {

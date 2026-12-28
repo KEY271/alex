@@ -18,8 +18,16 @@ use crate::{
 /// Count of occupation.
 pub const OCC_NB: usize = 64;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Repetition {
+    Draw,
+    PerpetualCheck { loser: Side },
+}
+
 #[derive(PartialEq, Eq, Clone)]
 pub struct StateInfo {
+    key: u64,
+    history_key: u64,
     pub checkers: Bitboard,
     pub blockers_king: Bitboard,
     pub blockers_prince: Bitboard,
@@ -101,7 +109,13 @@ impl StateInfo {
         let our_king = position.piece_list[position.side as usize][PieceType::King as usize][0];
         let our_prince = position.piece_list[position.side as usize][PieceType::Prince as usize][0];
 
+        let key = position.zobrist_key();
+        let history_key = position.states.last().map_or(0, |prev| {
+            prev.history_key.wrapping_mul(0x9e3779b97f4a7c15) ^ prev.key
+        });
         StateInfo {
+            key,
+            history_key,
             checkers,
             blockers_king: Self::calculate_blockers(position, our_king),
             blockers_prince: Self::calculate_blockers(position, our_prince),
@@ -159,6 +173,54 @@ impl Position {
     /// Zobrist key for the board, both hands, both transfer counts and turn.
     pub fn zobrist_key(&self) -> u64 {
         self.board_key ^ zobrist::state(self)
+    }
+
+    /// Move ordering uses position identity alone. Score bounds also depend
+    /// on the ordered sequence of positions that led here.
+    pub(crate) fn table_keys(&self) -> (u64, u64) {
+        let state = self.states.last().unwrap();
+        (state.key, state.history_key)
+    }
+
+    /// Adjudicate the third occurrence, counting the initial position.
+    pub fn repetition(&self) -> Option<Repetition> {
+        self.search_repetition(0)
+    }
+
+    /// A second occurrence suffices only if the earlier one was strictly
+    /// below the root. An actual threefold takes precedence over this shortcut.
+    pub(crate) fn search_repetition(&self, ply: usize) -> Option<Repetition> {
+        let (current, past) = self.states.split_last()?;
+        // A standalone transfer keeps the turn but permanently changes rights.
+        // Between equal positions turns must therefore alternate.
+        let mut matches = past
+            .iter()
+            .enumerate()
+            .rev()
+            .skip(1)
+            .step_by(2)
+            .filter(|(_, state)| state.key == current.key)
+            .map(|(i, _)| i);
+        let recent = matches.next()?;
+        let start = match matches.next() {
+            Some(first) => first,
+            None if past.len() - recent < ply => recent,
+            None => return None,
+        };
+
+        // Each pair starts with a move by the current side. The checkers
+        // on the starting position belong to the preceding move.
+        let mut us = true;
+        let mut them = true;
+        for pair in self.states[start + 1..].chunks_exact(2) {
+            us &= pair[0].checkers != 0;
+            them &= pair[1].checkers != 0;
+        }
+        Some(match (us, them) {
+            (true, false) => Repetition::PerpetualCheck { loser: self.side },
+            (false, true) => Repetition::PerpetualCheck { loser: !self.side },
+            _ => Repetition::Draw,
+        })
     }
 
     pub fn pieces(&self) -> Bitboard {

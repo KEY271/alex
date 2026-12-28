@@ -20,7 +20,7 @@ See the [README](../README.md#running-the-gui) for setup. In a normal build, `ju
 
 ## How the GUI plays a move
 
-1. On startup, `App` calls `GET /api/game`. The server's `Game::snapshot` returns the current position, game record, legal moves, and check status. [connect.ts](../client/src/utils/connect.ts) defines the request helper and response types.
+1. On startup, `App` calls `GET /api/game`. The server's `Game::snapshot` returns the current position, game record, legal moves, check status and a Japanese `repetition` message (`null` while play continues). [connect.ts](../client/src/utils/connect.ts) defines the request helper and response types.
 2. The `Position` class in [game.ts](../client/src/utils/game.ts) decodes the [MFEN](mfen.md) for display. [board.tsx](../client/src/components/board.tsx) filters the server's `legal` array by the selected piece and highlights destinations. If several moves lead to the same square, the GUI offers a choice.
 3. `App.commitMove` sends the move and current `revision` to `POST /api/move`. The server checks the revision, then `Game::play` matches the string against the legal moves for the position.
 4. The server records the move together with the side that played it, applies it with `Position::do_move`, increments `current` and `revision`, and returns a new snapshot. The GUI updates Redux and renders the new position.
@@ -106,7 +106,9 @@ Each completed iteration supplies the preferred line and score for the next dept
 
 `Position::zobrist_key()` combines the incremental board key with the current turn, both hands and both crown transfer counts. The board key distinguishes each archer load and every arrow on the board. The hand keys use the actual counts after a capture or drop, so a loaded archer in hand contributes an empty archer and its arrows separately. Counts of zero and two transfers grant different rights even though both put the crown on the king. Playing `D` followed by a shot produces the same key as the corresponding combined transfer and shot.
 
-Each search shares a table of 2²⁰ slots across iterative deepening passes. A lookup checks the entire key. Normal search uses a stored score for a cutoff only at the same remaining depth and only when the bound proves the score lies outside the open alpha-beta window. It searches in-window hits to build the principal variation. A stored move can still guide ordering at another depth, after the previous principal variation takes priority. Quiescence search does not use the table.
+Normal and quiescence search check for repetition before using cached scores or static evaluation. The [threefold rule](rules.md#end-of-the-game) takes precedence. To stop cycles early, search also scores a second occurrence if both positions are strictly after the root. A return to the root itself still requires three occurrences. A draw scores zero and perpetual check scores a win for the defender. An explicit MFEN starts a new history.
+
+Each search shares a table of 2²⁰ slots across iterative deepening passes. A lookup checks the entire key. Normal search uses a stored score for a cutoff only with matching history and remaining depth and only when the bound proves the score lies outside the open alpha-beta window. It searches in-window hits to build the principal variation. A stored move can still guide ordering across depths and histories, after the previous principal variation takes priority. Quiescence search does not use the table.
 
 ### Checking legality
 

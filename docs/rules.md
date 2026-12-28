@@ -76,6 +76,8 @@ Alex records crown transfers in two ways.
 
 ## End of the game
 
-The GUI displays check and the absence of legal moves separately. Both indicators together mean checkmate. In the main search, the engine scores a position with no legal moves as a loss for the side to move even outside check. The GUI does not declare a winner or adjudicate repeated positions.
+The GUI displays check and the absence of legal moves separately. Both indicators together mean checkmate. In the main search, the engine scores a position with no legal moves as a loss for the side to move even outside check. The game also ends when the same position occurs for the third time, counting the starting position. The board, both hands, side to move and both crown transfer counts must match. The moves between occurrences may differ.
+
+If exactly one player gave check on every one of their turns from the first occurrence through the third, that player loses for perpetual check. Otherwise the result is a draw. The GUI shows the outcome and stops play. You can return to an earlier position to try a different continuation.
 
 For the implementation, see [attack patterns](../crates/alex/src/bitboard.rs), [legal move generation](../crates/alex/src/movegen.rs), [position updates](../crates/alex/src/position.rs), and [standalone crown transfers in the server](../crates/alex-server/src/api.rs).

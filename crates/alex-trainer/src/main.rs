@@ -4,7 +4,7 @@ use alex::{
     eval::{Evaluator, DEFAULT},
     movegen::{GenType, MoveList},
     nnue::Network,
-    position::Position,
+    position::{Position, Repetition},
     search::{search_candidates, search_nodes},
     types::{move_to_mfen, Move, Side, Value as Score},
 };
@@ -14,7 +14,7 @@ use rand::{
 };
 use rand_xoshiro::Xoshiro256StarStar;
 use serde_json::{json, Value};
-use std::{collections::HashMap, env, error::Error, fs, thread};
+use std::{env, error::Error, fs, thread};
 
 const START: &str = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0";
 const OPENING: usize = 8;
@@ -86,7 +86,6 @@ fn sample(candidates: &[(Move, Score)], rng: &mut Xoshiro256StarStar) -> Option<
 fn play(seed: u64, nodes: u64, black: &Evaluator, white: &Evaluator, diversify: bool) -> Value {
     let mut p: Position = START.parse().unwrap();
     let mut rng = Xoshiro256StarStar::seed_from_u64(seed);
-    let mut history = HashMap::new();
     let mut moves = Vec::new();
     let mut fallbacks = 0;
     let mut sampled = Vec::new();
@@ -96,10 +95,14 @@ fn play(seed: u64, nodes: u64, black: &Evaluator, white: &Evaluator, diversify: 
         if list.size == 0 {
             break (if p.side == Side::Black { 0.0 } else { 1.0 }, "no_moves");
         }
-        let count = history.entry(p.zobrist_key()).or_insert(0);
-        *count += 1;
-        if *count == 4 {
-            break (0.5, "repetition");
+        if let Some(result) = p.repetition() {
+            break match result {
+                Repetition::Draw => (0.5, "repetition"),
+                Repetition::PerpetualCheck { loser } => (
+                    if loser == Side::Black { 0.0 } else { 1.0 },
+                    "perpetual_check",
+                ),
+            };
         }
         if moves.len() == LIMIT {
             break (0.5, "limit");
@@ -125,7 +128,9 @@ fn play(seed: u64, nodes: u64, black: &Evaluator, white: &Evaluator, diversify: 
                 .iter()
                 .max_by_key(|m| {
                     p.do_move(m.mv, None);
-                    let score = -model.evaluate(&p);
+                    let score = -p
+                        .repetition()
+                        .map_or_else(|| model.evaluate(&p), |result| result.score(p.side));
                     p.undo_move(m.mv);
                     score
                 })

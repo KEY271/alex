@@ -1,5 +1,5 @@
 //! Position identity for Macedonian shogi. Move history and piece-list order
-//! are deliberately excluded: neither affects the current rules or evaluation.
+//! are excluded so repetitions can be detected across different paths.
 
 use std::{array, sync::LazyLock};
 

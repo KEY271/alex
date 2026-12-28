@@ -4,7 +4,7 @@ use super::{
     eval::{Evaluator, DEFAULT},
     movegen::{GenType, MoveList},
     movepick::{MoveOrdering, MovePicker},
-    position::Position,
+    position::{Position, Repetition},
     tt::{Entry, Table},
     types::{
         get_capture, get_move_type, is_demise, Move, MoveType, PieceType, Value, MAX_PLY,
@@ -95,6 +95,16 @@ pub struct SearchInfo {
     pub root_moves: Vec<(Move, Value, Vec<Move>)>,
 }
 
+impl Repetition {
+    pub fn score(self, side: crate::types::Side) -> Value {
+        match self {
+            Repetition::Draw => 0,
+            Repetition::PerpetualCheck { loser } if loser == side => -VALUE_WIN,
+            Repetition::PerpetualCheck { .. } => VALUE_WIN,
+        }
+    }
+}
+
 pub fn search(position: &mut Position, time: f64) -> Option<SearchInfo> {
     run(position, || {
         std::sync::LazyLock::force(&DEFAULT);
@@ -126,6 +136,9 @@ fn training_context(nodes: u64, evaluator: &Evaluator) -> SearchContext<'_> {
 /// Return the top k moves at a common, completed depth. A fail-low below
 /// the current kth score is sufficient to discard a move, never to sample it.
 pub fn search_candidates(position: &mut Position, nodes: u64, k: usize) -> Vec<(Move, Value)> {
+    if position.repetition().is_some() {
+        return Vec::new();
+    }
     let mut moves = MoveList::new();
     moves.generate(position, GenType::Legal);
     let k = k.min(moves.size);
@@ -172,6 +185,9 @@ fn run<'a>(
     position: &mut Position,
     start: impl FnOnce() -> Option<SearchContext<'a>>,
 ) -> Option<SearchInfo> {
+    if position.repetition().is_some() {
+        return None;
+    }
     let mut moves = MoveList::new();
     moves.generate(position, GenType::Legal);
     if moves.size == 0 {
@@ -228,7 +244,7 @@ const MAX_MOVE: usize = 64;
 
 /// Exclude checks, unresolved tactics and positions with expensive capture trees.
 pub fn quiet_for_training(position: &mut Position) -> bool {
-    if position.checkers() != 0 {
+    if position.checkers() != 0 || position.repetition().is_some() {
         return false;
     }
     let alpha = DEFAULT.evaluate(position) + 30;
@@ -413,9 +429,12 @@ fn search_node(
         return qsearch(position, alpha, beta, 0, ply, &mut context.timer);
     }
     context.timer.visit_node(ply)?;
-    let key = position.zobrist_key();
+    if let Some(result) = position.search_repetition(ply) {
+        return Some(result.score(position.side));
+    }
+    let (key, history_key) = position.table_keys();
     let hit = context.table.probe(key);
-    if let Some(value) = hit.and_then(|entry| entry.cutoff(depth, alpha, beta)) {
+    if let Some(value) = hit.and_then(|entry| entry.cutoff(history_key, depth, alpha, beta)) {
         return Some(value);
     }
     let original_alpha = alpha;
@@ -467,9 +486,15 @@ fn search_node(
     }
 
     if let Some(mv) = best_move {
-        context
-            .table
-            .store(Entry::new(key, depth, mv, bestvalue, original_alpha, beta));
+        context.table.store(Entry::new(
+            key,
+            history_key,
+            depth,
+            mv,
+            bestvalue,
+            original_alpha,
+            beta,
+        ));
         Some(bestvalue)
     } else {
         Some(-VALUE_WIN)
@@ -485,6 +510,9 @@ fn qsearch(
     keeper: &mut TimeKeeper,
 ) -> Option<Value> {
     keeper.visit_node(base + ply)?;
+    if let Some(result) = position.search_repetition(base + ply) {
+        return Some(result.score(position.side));
+    }
     if ply >= MAX_PLY {
         return Some(0);
     }
@@ -524,6 +552,92 @@ mod tests {
     use crate::eval::eval;
 
     const START: &str = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0";
+
+    const KNIGHT: &str = "8/4k3/8/8/3N4/8/8/K7 b - 0 0";
+    const CHECKS: [&str; 4] = ["D4F5", "E7E6", "F5D4", "E6E7"];
+    const QUIET: [&str; 4] = ["A1A2", "E7D7", "A2A1", "D7E7"];
+
+    fn play(p: &mut Position, moves: &[&str]) {
+        for name in moves {
+            let mv = p.read_move(name.to_string()).unwrap();
+            let mut legal = MoveList::new();
+            legal.generate(p, GenType::Legal);
+            assert!(legal.slice(0).iter().any(|m| m.mv == mv), "{name} at {p}");
+            p.do_move(mv, None);
+        }
+    }
+
+    #[test]
+    fn repetition_requires_three_occurrences_at_or_before_root() {
+        let mut p: Position = KNIGHT.parse().unwrap();
+        play(&mut p, &QUIET);
+        assert_eq!(p.repetition(), None);
+        assert_eq!(p.search_repetition(3), None);
+        assert_eq!(p.search_repetition(4), None);
+        play(&mut p, &QUIET[..1]);
+        assert_eq!(p.search_repetition(5), Some(Repetition::Draw));
+        assert_eq!(p.repetition(), None);
+        play(&mut p, &QUIET[1..]);
+        assert_eq!(p.repetition(), Some(Repetition::Draw));
+        assert!(search_nodes(&mut p, 500, &DEFAULT).is_none());
+        assert!(search_candidates(&mut p, 500, 1).is_empty());
+    }
+
+    #[test]
+    fn interrupted_checks_draw_even_if_the_final_cycle_is_all_checks() {
+        let mut p: Position = KNIGHT.parse().unwrap();
+        play(&mut p, &QUIET);
+        play(&mut p, &CHECKS);
+        assert_eq!(p.repetition(), Some(Repetition::Draw));
+        assert_eq!(p.search_repetition(5), Some(Repetition::Draw));
+    }
+
+    #[test]
+    fn perpetual_check_loses_for_the_checker_in_both_searches() {
+        use crate::types::Side;
+        let mut p: Position = KNIGHT.parse().unwrap();
+        play(&mut p, &CHECKS);
+        play(&mut p, &CHECKS[..1]);
+        let mut context = training_context(100, &DEFAULT);
+        let mut line = Line::new();
+        // White is checked. The first occurrence was one ply below the root.
+        for depth in [0, 1] {
+            let node = Node {
+                depth,
+                ply: 5,
+                pv: &[],
+            };
+            assert_eq!(
+                search_node(&mut p, -VALUE_INF, VALUE_INF, node, &mut context, &mut line),
+                Some(VALUE_WIN)
+            );
+        }
+        assert_eq!(context.timer.nodes, 2);
+        assert!(context.table.probe(p.zobrist_key()).is_none());
+        assert_eq!(p.repetition(), None);
+        play(&mut p, &CHECKS[1..]);
+        assert_eq!(
+            p.repetition(),
+            Some(Repetition::PerpetualCheck { loser: Side::Black })
+        );
+        assert_eq!(
+            qsearch(&mut p, -VALUE_INF, VALUE_INF, 0, 1, &mut context.timer),
+            Some(-VALUE_WIN)
+        );
+    }
+
+    #[test]
+    fn root_move_can_win_by_escaping_the_last_check() {
+        let mut p: Position = KNIGHT.parse().unwrap();
+        play(&mut p, &CHECKS);
+        play(&mut p, &CHECKS[..3]);
+        let winning_move = p.read_move(CHECKS[3].into()).unwrap();
+        let original = p.clone();
+        let info = search_nodes(&mut p, 500, &DEFAULT).unwrap();
+        assert_eq!((info.mv, info.value), (winning_move, VALUE_WIN));
+        assert!(p == original);
+    }
+
     #[test]
     fn candidates_match_the_top_four_full_window_scores() {
         let mut p: Position = START.parse().unwrap();
@@ -677,9 +791,13 @@ mod tests {
                 )
                 .unwrap();
             position.do_move(mv, None);
-            let entry = context.table.probe(position.zobrist_key()).unwrap();
+            let (key, history_key) = position.table_keys();
+            let entry = context.table.probe(key).unwrap();
             position.undo_move(mv);
-            assert_eq!(entry.cutoff(expected_depth, -beta, -alpha), Some(-score));
+            assert_eq!(
+                entry.cutoff(history_key, expected_depth, -beta, -alpha),
+                Some(-score)
+            );
         }
     }
 

@@ -6,6 +6,7 @@ export type Game = {
     revision: number;
     legal: string[];
     check: boolean;
+    repetition: string | null;
 };
 
 export type Analysis = {

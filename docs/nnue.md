@@ -4,6 +4,8 @@ The trainer supports two experimental networks, [stage 1](../training/nnue/stage
 
 ## Reproduce the runs
 
+The recorded experiments used fourfold repetition with no penalty for perpetual check. New games use the [threefold rule](rules.md#end-of-the-game), so regenerate the pilot games for a new run under the current rules.
+
 Run these commands from the repository root. Training uses CPU PyTorch and NumPy. These runs used PyTorch 2.16.0 and NumPy 2.5.3 on arm64 macOS. Use separate seeds for training and evaluation. Keep intermediate data outside version control. Cleaning the Cargo target directory removes the generated data.
 
 ```sh
@@ -47,10 +49,10 @@ python training/report.py target/nnue/direct.jsonl
 
 - The [pilot](training.md) and paired arena use eight uniformly random opening plies. Each arena seed plays both colors. Every match search has the same node limit and transposition table size. These tests measure performance at equal node budgets.
 - Stage 2 uses the classical engine and a 5,000-node budget per searched move. The first four plies are uniformly random. Plies 5–16 sample the top four moves. Plies 17–40 sample the top three with probability 0.1. Other plies use the best move. The opening sampler uses the last completed MultiPV iteration. It discards moves more than 200 points behind the best and weights the rest by the exponential of their score difference divided by 100. The game record includes the zero-based indices of sampled plies.
-- No legal move loses. Four occurrences of a position draw. Games stop after 300 plies. If the budget expires before depth one, the trainer records a fallback and picks the best static successor.
+- No legal move loses. In these experiments, four occurrences of a position drew. Games stop after 300 plies. If the budget expires before depth one, the trainer records a fallback and picks the best static successor.
 - The labeler checks the legality of every move. It skips the initial uniform opening, repeated positions within a game, checks and positions that fail the pilot's quietness test. The original engine searches each retained position with 20,000 nodes. Missing iterations and forced wins or losses are excluded and counted.
 - Each JSONL record holds the seed, Black's score, end reason, teacher budget, exclusion counts and rows. Each row contains the Black-to-move flag, teacher score, completed depth, baseline static score and two sparse index lists. Scores are relative to the player to move.
-- Validation uses seeds divisible by five. Training samples positions equally. The target averages the actual result in the moving player's perspective and the sigmoid of the teacher score divided by 2804.173, the temperature from the pilot. Repetitions score 0.5. For games stopped at 300 plies the target uses only the teacher prediction.
+- Validation uses seeds divisible by five. Training samples positions equally. The target averages the actual result in the moving player's perspective and the sigmoid of the teacher score divided by 2804.173, the temperature from the pilot. Drawn repetitions score 0.5. For games stopped at 300 plies the target uses only the teacher prediction.
 - The optimizer minimizes binary cross-entropy with AdamW and a cosine learning-rate schedule for up to 24 epochs. Stop after five epochs without improvement and export the best validation checkpoint. Both views receive the same random file reflection on half of the training examples. The feature learning rate is 0.00015 and the remaining learning rate starts at 0.002. The batch size is 2,048. The seed is 42.
 
 ## Representation and inference

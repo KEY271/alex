@@ -110,8 +110,14 @@ export default function SideMenu({ game, seek, valid, reset, analyze, result, pl
                     onClick={() => analyze(false)}>
                     解析する
                 </button>
-                {game.check && <span>王手</span>}
-                {!game.legal.length && <span>合法手なし</span>}
+                {game.repetition ? (
+                    <span className="w-24" role="status">{game.repetition}</span>
+                ) : (
+                    <>
+                        {game.check && <span>王手</span>}
+                        {!game.legal.length && <span>合法手なし</span>}
+                    </>
+                )}
             </div>
             <Record game={game} seek={seek} />
         </aside>
