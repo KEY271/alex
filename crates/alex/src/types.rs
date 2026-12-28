@@ -369,6 +369,9 @@ pub fn get_to(m: Move) -> Square {
 }
 
 pub fn move_to_mfen(m: Move, side: Side) -> String {
+    if m == MOVE_DEMISE {
+        return "D".into();
+    }
     let demise = if is_demise(m) { "D" } else { "" };
     match get_move_type(m) {
         MoveType::Normal => format!("{}{}{}", get_from(m), get_to(m), demise),

@@ -2,10 +2,9 @@ use std::sync::{Arc, Mutex};
 
 use alex::{
     eval::HYBRID,
-    movegen::{GenType, MoveList},
     position::{Position, Repetition},
     search::search,
-    types::{move_to_mfen, Move, Side, Value, MOVE_DEMISE},
+    types::{move_to_mfen, Move, Side, Value},
 };
 use axum::{extract::State, http::StatusCode, Json};
 use serde::{Deserialize, Serialize};
@@ -80,14 +79,6 @@ pub struct Snapshot {
     repetition: Option<&'static str>,
 }
 
-fn notation(mv: Move, side: Side) -> String {
-    if mv == MOVE_DEMISE {
-        "D".into()
-    } else {
-        move_to_mfen(mv, side)
-    }
-}
-
 impl Game {
     fn check_revision(&self, expected: Option<u64>) -> Result<(), Error> {
         if expected.is_some_and(|r| r != self.revision) {
@@ -104,18 +95,10 @@ impl Game {
         if p.repetition().is_some() {
             return Vec::new();
         }
-        let mut list = MoveList::new();
-        list.generate(p, GenType::Legal);
-        let mut moves = Vec::new();
-        for i in 0..list.size {
-            let mv = list.at(i).mv;
-            moves.push((notation(mv, p.side), mv));
-        }
-        // The GUI also allows transferring the crown before choosing a move.
-        if p.can_demise() {
-            moves.push(("D".into(), MOVE_DEMISE));
-        }
-        moves
+        p.playable_moves()
+            .into_iter()
+            .map(|mv| (move_to_mfen(mv, p.side), mv))
+            .collect()
     }
 
     fn snapshot(&self) -> Json<Snapshot> {
@@ -126,7 +109,7 @@ impl Game {
             moves: self
                 .moves
                 .iter()
-                .map(|&(mv, side)| notation(mv, side))
+                .map(|&(mv, side)| move_to_mfen(mv, side))
                 .collect(),
             current: self.current,
             revision: self.revision,
@@ -299,7 +282,7 @@ pub async fn post_bestmove(
         pv: vec![],
     };
     if let Some(info) = info {
-        best.mfen = notation(info.mv, side);
+        best.mfen = move_to_mfen(info.mv, side);
         best.depth = info.depth;
         best.seldepth = info.seldepth;
         best.nodes = info.nodes;
@@ -308,11 +291,11 @@ pub async fn post_bestmove(
         best.hashfull = info.hashfull;
         best.value = info.value;
         for (mv, value, line) in info.root_moves {
-            best.root_moves.push((notation(mv, side), value));
+            best.root_moves.push((move_to_mfen(mv, side), value));
             if mv == info.mv {
                 let mut turn = !side;
                 for reply in line {
-                    best.pv.push(notation(reply, turn));
+                    best.pv.push(move_to_mfen(reply, turn));
                     turn = !turn;
                 }
             }
@@ -375,6 +358,22 @@ mod tests {
         assert_eq!(after.revision, before.revision);
         assert_eq!(after.current, 0);
         assert_eq!(after.mfen, INITIAL);
+    }
+
+    #[test]
+    fn combined_transfer_is_one_record_even_when_the_recipient_is_attacked() {
+        let start = "k2b4/8/8/8/8/8/4G3/3PK3 b - 0 0";
+        let mut game = Game::new(start.into(), start.parse().unwrap(), 0);
+        assert!(game.play("D").is_err());
+        assert!(game.play("E2F2D").is_err());
+        let snapshot = game.snapshot();
+        assert!(snapshot.legal.contains(&"E2D2".to_string()));
+        assert!(snapshot.legal.contains(&"E2D2D".to_string()));
+        let after = game.play("E2D2D").unwrap();
+        assert_eq!(after.moves, ["E2D2D"]);
+        assert_eq!(after.mfen, "k2b4/8/8/8/8/8/3G4/3PK3 w - 1 0");
+        assert_eq!(game.seek(0).unwrap().mfen, start);
+        assert_eq!(game.seek(1).unwrap().mfen, after.mfen);
     }
 
     #[test]

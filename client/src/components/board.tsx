@@ -21,24 +21,26 @@ const handPieces = [
     [PieceType.Light, "L", "歩"]
 ] as const;
 
-function option(move: string) {
+function option(action: string) {
+    const move = action.replace(/D$/, "");
     if (move.length === 3) return "矢 " + "ABC".indexOf(move[2].toUpperCase()) + " 本";
     return move.endsWith("S") ? "射撃" : "移動";
 }
 
 export default function Board({ game, position, play, flipped, disabled }: Props) {
+    const [transfer, setTransfer] = useState(false);
     const [selected, select] = useState("");
     const [choices, setChoices] = useState<string[]>([]);
     const last = squares(game.moves[game.current - 1] ?? "");
     const targets = new Map<string, string[]>();
-    for (const move of game.legal) {
-        // Human players transfer the crown explicitly before choosing a move.
-        if (!selected || move.endsWith("D")) continue;
+    for (const action of game.legal) {
+        if (!selected || action === "D" || action.endsWith("D") !== transfer) continue;
+        const move = transfer ? action.slice(0, -1) : action;
         const drop = move.length === 3;
         const source = drop ? move[2].toUpperCase().replace(/[BC]/, "A") : move.slice(0, 2);
         if (source !== selected) continue;
         const dest = drop ? move.slice(0, 2) : move.slice(2, 4);
-        targets.set(dest, [...(targets.get(dest) ?? []), move]);
+        targets.set(dest, [...(targets.get(dest) ?? []), action]);
     }
 
     const top = flipped ? Side.Black : Side.White;
@@ -119,15 +121,20 @@ export default function Board({ game, position, play, flipped, disabled }: Props
         });
     };
     const demise = (side: Side) => {
-        const unavailable = disabled || side !== position.side || !game.legal.includes("D");
+        const unavailable = disabled || side !== position.side || !game.legal.some((m) => m !== "D" && m.endsWith("D"));
+        const active = transfer && side === position.side;
         return (
             <button
                 data-rev={side === top}
                 disabled={unavailable}
-                className="border border-black bg-gray-200 p-1 data-[rev=true]:rotate-180
+                aria-pressed={active}
+                className="border border-black bg-gray-200 p-1 aria-pressed:bg-[lightsalmon] data-[rev=true]:rotate-180
                     hover:[&:not([disabled])]:bg-[lightsalmon]"
-                onClick={() => play("D")}>
-                譲位
+                onClick={() => {
+                    select("");
+                    setTransfer(!transfer);
+                }}>
+                {active ? "取消" : "譲位"}
             </button>
         );
     };

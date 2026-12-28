@@ -67,12 +67,10 @@ Captured pieces become available to the capturing player. A captured uncrowned k
 
 A player is in check when the opponent attacks the crowned piece. To escape check, move the crowned piece to safety, capture the attacker, block an archer's shot or a two-square infantry advance, or transfer the crown when possible. You cannot end your turn with your crowned piece under attack.
 
-A crown transfer changes which piece must be protected. Both pieces keep their positions and movement rules. Each side can transfer the crown **at most twice**, from king to prince and then back to king. The recipient must be on the board and safe from attack before the transfer. For example, losing the prince before the first transfer leaves the crown on the king for the rest of the game.
+A crown transfer changes which piece must be protected. Both pieces keep their positions and movement rules. Each side can transfer the crown **at most twice**, from king to prince and then back to king. The recipient must be on the board. Alex treats a combined transfer and move as one action. Only the new crown's safety on the final board matters. Even if both pieces start under attack, the player can transfer and move the new crown, capture an attacker or block an attack in the same turn. For example, losing the prince before the first transfer leaves the crown on the king for the rest of the game.
 
-Alex records crown transfers in two ways.
-
-- **Standalone transfer.** To transfer the crown, press the button beside your pieces in hand before selecting a move. The transfer takes effect immediately. This is available even outside check. The transfer adds one row to the record, and you still have the move.
-- **Transfer combined with a move.** When in check, Alex can transfer the crown and make a move in a single entry. The GUI displays these engine moves in the record.
+- **Combined transfer.** Press **譲位** to show moves that leave the new crown safe. Select the piece and destination to commit both actions in one record entry, or press **取消** to cancel the transfer selection.
+- **Standalone transfer.** The CLI and API also accept the older standalone `D` notation when the recipient is already safe. This occupies a separate record entry and keeps the same side to move.
 
 ## End of the game
 

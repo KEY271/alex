@@ -1,15 +1,18 @@
 //! Slow reference generator. Use coordinates and the board after each move,
 //! independently of the engine's attack tables, pins and evasion masks.
 use alex::{
+    eval::HYBRID,
     movegen::{GenType, MoveList},
+    movepick::MovePicker,
     position::Position,
+    search::search_nodes,
     types::{
         get_from, get_move_type, get_pt, get_to, make_move_drop, make_move_normal,
         make_move_return, make_move_shoot, make_move_supply, move_to_mfen, Move, MoveType, Piece,
         PieceType::{
             self, Archer0, Archer1, Archer2, Arrow, General, Heavy, King, Knight, Light, Prince,
         },
-        Side, Square, MOVE_DEMISE,
+        Side, Square, MOVE_DEMISE, VALUE_WIN,
     },
 };
 use num_traits::FromPrimitive;
@@ -83,7 +86,7 @@ fn safe(board: &Board, side: Side, crown: PieceType) -> bool {
     })
 }
 
-fn reference(p: &Position) -> Vec<Move> {
+fn reference(p: &Position, include_optional: bool) -> Vec<Move> {
     let board = &p.grid;
     let side = p.side;
     let count = p.demise[side as usize];
@@ -93,9 +96,9 @@ fn reference(p: &Position) -> Vec<Move> {
         (King, Prince)
     };
     let check = !safe(board, side, crown);
-    let transfer = count < 2 && safe(board, side, next);
+    let transfer = count < 2 && board.contains(&next.into_piece(side));
     assert_eq!(check, p.checkers() != 0, "{p}");
-    assert_eq!(transfer, p.can_demise(), "{p}");
+    assert_eq!(transfer && safe(board, side, next), p.can_demise(), "{p}");
 
     let mut moves = Vec::new();
     let mut consider = |mv: Move| {
@@ -113,10 +116,12 @@ fn reference(p: &Position) -> Vec<Move> {
             MoveType::Drop => after[to] = get_pt(mv).into_piece(side),
             MoveType::Supply => {}
         }
-        if safe(&after, side, crown) {
+        let keeps_crown_safe = safe(&after, side, crown);
+        if keeps_crown_safe {
             moves.push(mv);
         }
-        if check && transfer && safe(&after, side, next) {
+        if (include_optional || check || !keeps_crown_safe) && transfer && safe(&after, side, next)
+        {
             moves.push(mv | MOVE_DEMISE);
         }
     };
@@ -168,7 +173,7 @@ fn reference(p: &Position) -> Vec<Move> {
 }
 
 fn compare(p: &Position) -> Vec<Move> {
-    let expected = reference(p);
+    let expected = reference(p, false);
     let mut list = MoveList::new();
     list.generate(p, GenType::Legal);
     let sorted = |moves: &[Move]| {
@@ -182,6 +187,11 @@ fn compare(p: &Position) -> Vec<Move> {
     let actual: Vec<_> = list.slice(0).iter().map(|m| m.mv).collect();
     // Keep duplicates visible even when the distinct legal moves agree.
     assert_eq!(sorted(&actual), sorted(&expected), "{p}");
+    let mut playable = reference(p, true);
+    if !playable.is_empty() && p.can_demise() {
+        playable.push(MOVE_DEMISE);
+    }
+    assert_eq!(sorted(&p.playable_moves()), sorted(&playable), "{p}");
     expected
 }
 
@@ -204,8 +214,80 @@ fn pseudo_legal_move_constraints() {
 }
 
 #[test]
+fn transfer_releases_the_mating_knight_outside_check() {
+    let mut p: Position = "k3b3/3N4/1G2N3/8/8/8/8/3PK3 b - 0 0".parse().unwrap();
+    let original = p.clone();
+    assert_eq!(p.checkers(), 0);
+    let mate = p.read_move("E6C7D".into()).unwrap();
+    let moves = compare(&p);
+    assert!(moves.contains(&mate));
+    assert!(!moves.contains(&(mate & !MOVE_DEMISE)));
+
+    let info = search_nodes(&mut p, 2000, &HYBRID).unwrap();
+    assert_eq!((info.mv, info.value), (mate, VALUE_WIN));
+    // Undo can reorder the two knights in the internal piece list.
+    assert_eq!(p.to_string(), original.to_string());
+    assert_eq!(p.zobrist_key(), original.zobrist_key());
+    assert_eq!(compare(&p), moves);
+    p.do_move(mate, None);
+    assert_ne!(p.checkers(), 0);
+    assert!(compare(&p).is_empty());
+}
+
+#[test]
+fn both_pickers_include_captures_requiring_a_transfer() {
+    let p: Position = "k3b3/2l5/1G2N3/8/8/8/8/3PK3 b - 0 0".parse().unwrap();
+    let capture = p.read_move("E6C7D".into()).unwrap();
+    assert!(compare(&p).contains(&capture));
+    for mut picker in [MovePicker::new(&p), MovePicker::qsearch()] {
+        let moves: Vec<_> = std::iter::from_fn(|| picker.next_move(&p)).collect();
+        assert_eq!(moves.iter().filter(|&&mv| mv == capture).count(), 1);
+        assert!(!moves.contains(&(capture & !MOVE_DEMISE)));
+    }
+}
+
+#[test]
+fn transfer_safety_depends_on_the_final_board() {
+    for (mfen, valid, invalid) in [
+        // E2 was shielding the old king. Moving to D2 blocks the other archer.
+        ("k2bb3/8/8/8/8/8/4G3/3PK3 b - 0 0", "E2D2D", "E2F2D"),
+        // Both royals are attacked. Move, interpose or shoot to protect the prince.
+        ("1k1bb3/8/8/8/8/8/8/B2PK3 b L 0 0", "D1C2D", "D1D2D"),
+        ("1k1bb3/8/8/8/8/8/8/B2PK3 b L 0 0", "D2LD", "E2LD"),
+        ("1k1bb3/8/8/8/8/8/8/B2PK3 b L 0 0", "A1D4SD", "A1C3SD"),
+        ("1k1bb3/8/8/B7/8/8/8/3PK3 b - 0 0", "A5D8SD", "A5B5SD"),
+        // A short-range attacker is captured, or a heavy infantry jump blocked.
+        ("k3b3/8/8/8/8/8/3lG3/3PK3 b - 0 0", "E2D2D", "E2F2D"),
+        ("k3b3/8/8/8/8/3h4/8/3PK3 b L 0 0", "D2LD", "E2LD"),
+        // Return the crown to the king.
+        ("k2bb3/8/8/8/8/8/8/3KP3 b - 1 0", "D1C2D", "D1D2D"),
+    ] {
+        let mut p: Position = mfen.parse().unwrap();
+        assert!(!p.can_demise());
+        let moves = compare(&p);
+        let mv = p.read_move(valid.into()).unwrap();
+        assert!(p.is_pseudo_legal(mv));
+        assert!(moves.contains(&mv), "{mfen} {valid}");
+        assert!(
+            !moves.contains(&p.read_move(invalid.into()).unwrap()),
+            "{mfen} {invalid}"
+        );
+        let side = p.side;
+        p.do_move(mv, None);
+        assert!(!p.is_attacked(p.crown_sq(side), side));
+        p.undo_move(mv);
+        assert_eq!(p.to_string(), mfen);
+    }
+}
+
+#[test]
 fn checks_pins_transfers_and_archers() {
     for mfen in [
+        "k3b3/8/8/8/8/8/A3R3/3PK3 b - 0 0",
+        "k7/8/8/8/8/6n1/8/3PK3 b - 0 0",
+        "k2bb3/8/8/8/8/8/4N3/3PK3 b - 0 0",
+        "k2b4/8/8/8/8/8/3N4/3PK3 b - 1 0",
+        "k3b3/8/8/8/8/8/4N3/3PK3 b - 2 0",
         "k7/8/8/8/8/8/4l3/4K3 b - 0 0",
         "k7/8/8/8/8/5n2/4b3/4K3 b - 0 0",
         "3kp3/4H3/8/8/8/8/8/K7 w - 0 1",

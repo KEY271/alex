@@ -71,6 +71,20 @@ pub enum GenType {
 }
 
 impl MoveList {
+    // Only steps and arrow returns vacate an occupied square. Outside
+    // check, replace a move that exposes the crown with its transfer
+    // variant. The usual legality filter then protects the new crown.
+    fn push_vacating(&mut self, position: &Position, mv: Move) {
+        let needs_transfer = position.checkers() == 0 && !position.is_legal(mv);
+        self.push(
+            if needs_transfer && position.transfer_recipient().is_some() {
+                mv | MOVE_DEMISE
+            } else {
+                mv
+            },
+        );
+    }
+
     /// Generates normal moves.
     fn generate_move_normal(&mut self, position: &Position, target: Bitboard) {
         for pt in PieceType::iter() {
@@ -81,11 +95,10 @@ impl MoveList {
                 let movable_sq =
                     KG_BITBOARD.movable_sq[pt.into_piece(position.side) as usize][sq as usize];
                 foreach_bb!(movable_sq & target, sq2, {
-                    self.push(make_move_normal(
-                        position.grid[sq2 as usize].split().0,
-                        sq,
-                        sq2,
-                    ));
+                    self.push_vacating(
+                        position,
+                        make_move_normal(position.grid[sq2 as usize].split().0, sq, sq2),
+                    );
                 });
             });
         }
@@ -95,11 +108,14 @@ impl MoveList {
             } else {
                 sq as usize + 16
             };
-            self.push(make_move_normal(
-                position.grid[sq as usize].pt(),
-                Square::from_usize(from).unwrap(),
-                sq,
-            ));
+            self.push_vacating(
+                position,
+                make_move_normal(
+                    position.grid[sq as usize].pt(),
+                    Square::from_usize(from).unwrap(),
+                    sq,
+                ),
+            );
         });
     }
 
@@ -127,7 +143,7 @@ impl MoveList {
             sq,
             {
                 foreach_bb!(position.arrow_attacks(sq) & bb, sq2, {
-                    self.push(make_move_return(sq, sq2));
+                    self.push_vacating(position, make_move_return(sq, sq2));
                 });
             }
         );
@@ -203,7 +219,7 @@ impl MoveList {
 
     /// Generates moves to evade.
     fn generate_evasion(&mut self, position: &Position) {
-        if position.can_demise() {
+        if position.transfer_recipient().is_some() {
             let start = self.size;
             self.generate(position, GenType::All);
             for s in self.slice_mut(start) {
@@ -311,28 +327,52 @@ impl MoveList {
 }
 
 impl Position {
-    /// Whether the current player can transfer the crown before moving.
-    pub fn can_demise(&self) -> bool {
+    fn transfer_recipient(&self) -> Option<Square> {
         let side = self.side as usize;
         let recipient = match self.demise[side] {
             0 => PieceType::Prince,
             1 => PieceType::King,
-            _ => return false,
+            _ => return None,
         };
         let sq = self.piece_list[side][recipient as usize][0];
-        sq != Square::NONE && !self.is_attacked(sq, self.side)
+        (sq != Square::NONE).then_some(sq)
+    }
+
+    /// A standalone D leaves the board unchanged and must be safe immediately.
+    pub fn can_demise(&self) -> bool {
+        self.transfer_recipient()
+            .is_some_and(|sq| !self.is_attacked(sq, self.side))
+    }
+
+    /// Include optional transfers omitted by search, for human play and replay.
+    pub fn playable_moves(&self) -> Vec<Move> {
+        let mut list = MoveList::new();
+        list.generate(self, GenType::Legal);
+        let mut moves: Vec<_> = list.slice(0).iter().map(|m| m.mv).collect();
+        if self.checkers() == 0 && self.transfer_recipient().is_some() {
+            // Each move absent from the search list already failed both ways.
+            moves.extend(
+                list.slice(0)
+                    .iter()
+                    .filter(|m| !is_demise(m.mv))
+                    .map(|m| m.mv | MOVE_DEMISE)
+                    .filter(|&mv| self.is_legal(mv)),
+            );
+        }
+        if self.can_demise() && !moves.is_empty() {
+            moves.push(MOVE_DEMISE);
+        }
+        moves
     }
 
     pub fn is_pseudo_legal(&self, mv: Move) -> bool {
         let typ = get_move_type(mv);
         let to = get_to(mv);
-        if is_demise(mv) {
-            if !self.can_demise() {
-                return false;
-            }
-            if mv == MOVE_DEMISE {
-                return true;
-            }
+        if mv == MOVE_DEMISE {
+            return self.can_demise();
+        }
+        if is_demise(mv) && self.transfer_recipient().is_none() {
+            return false;
         }
         match typ {
             MoveType::Normal => {
@@ -463,12 +503,65 @@ impl Position {
         true
     }
 
+    // Test the final position without making a copy of the board or its history.
+    // Only a captured enemy disappears. Loaded archers and heavy infantry
+    // also need the updated occupancy to detect opened and blocked lines.
+    fn transfer_is_safe(&self, mv: Move, mut crown: Square) -> bool {
+        let enemy = !self.side;
+        let to = get_to(mv);
+        let target = 1u64 << to as usize;
+        let mut occupied = self.pieces();
+        let mut enemies = self.pieces_side(enemy);
+        match get_move_type(mv) {
+            MoveType::Normal => {
+                let from = get_from(mv);
+                if from == crown {
+                    crown = to;
+                }
+                occupied = (occupied & !(1u64 << from as usize)) | target;
+                enemies &= !target;
+            }
+            MoveType::Shoot | MoveType::Drop => {
+                occupied |= target;
+                enemies &= !target;
+            }
+            MoveType::Return => occupied &= !(1u64 << get_from(mv) as usize),
+            MoveType::Supply => {}
+        }
+
+        let sq = crown as usize;
+        let captured = self.pieces_side(enemy) & !enemies;
+        let removed_effect = captured != 0
+            && bit(
+                KG_BITBOARD.movable_sq[self.grid[to as usize] as usize][to as usize],
+                sq,
+            ) != 0;
+        if self.effects[enemy as usize][sq] > usize::from(removed_effect) {
+            return false;
+        }
+        let heavy = enemies & self.pieces_pt(PieceType::Heavy);
+        if bit(KG_BITBOARD.heavy_attacks(heavy, occupied, enemy), sq) != 0 {
+            return false;
+        }
+        let archers =
+            enemies & (self.pieces_pt(PieceType::Archer1) | self.pieces_pt(PieceType::Archer2));
+        archers & KG_BITBOARD.arrow_attacks(occupied, crown) == 0
+    }
+
     pub fn is_legal(&self, mv: Move) -> bool {
+        if mv == MOVE_DEMISE {
+            return self.can_demise();
+        }
+        if is_demise(mv) {
+            return self
+                .transfer_recipient()
+                .is_some_and(|sq| self.transfer_is_safe(mv, sq));
+        }
         match get_move_type(mv) {
             MoveType::Normal | MoveType::Return => {
                 let from = get_from(mv);
                 let to = get_to(mv);
-                let demise = self.demise[self.side as usize] + if is_demise(mv) { 1 } else { 0 };
+                let demise = self.demise[self.side as usize];
                 let (blockers, crown_sq) = if demise % 2 == 0 {
                     (
                         self.blockers_king(),

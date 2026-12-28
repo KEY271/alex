@@ -1,8 +1,7 @@
 use alex::{
-    movegen::{GenType, MoveList},
     position::{Position, Repetition},
     search::search,
-    types::{move_to_mfen, MOVE_DEMISE},
+    types::move_to_mfen,
 };
 use nom::{
     branch::alt,
@@ -84,18 +83,11 @@ fn replay(mfen: &str, moves: &[String]) -> Result<Position, String> {
         if p.repetition().is_some() {
             return Err("info string game ended by repetition".into());
         }
-        let mv = if name == "D" && p.can_demise() {
-            MOVE_DEMISE
-        } else {
-            let mut legal = MoveList::new();
-            legal.generate(&p, GenType::Legal);
-            legal
-                .slice(0)
-                .iter()
-                .find(|candidate| move_to_mfen(candidate.mv, p.side) == *name)
-                .ok_or_else(|| format!("illegal move: {name}"))?
-                .mv
-        };
+        let mv = p
+            .playable_moves()
+            .into_iter()
+            .find(|&mv| move_to_mfen(mv, p.side) == *name)
+            .ok_or_else(|| format!("illegal move: {name}"))?;
         p.do_move(mv, None);
     }
     Ok(p)
@@ -226,5 +218,10 @@ mod tests {
         assert_eq!(combined.to_string(), "3kb3/8/8/8/8/8/R7/A2PK3 w - 1 0");
         assert_eq!(combined.to_string(), separate.to_string());
         assert!(setup("position startpos moves D A2A3").is_ok());
+        let pinned = "position mfen k2bb3/8/8/8/8/8/4G3/3PK3 b - 0 0 moves";
+        assert!(setup(&format!("{pinned} D E2D2")).is_err());
+        assert!(setup(&format!("{pinned} E2F2D")).is_err());
+        let saved = setup(&format!("{pinned} E2D2D")).unwrap();
+        assert_eq!(saved.to_string(), "k2bb3/8/8/8/8/8/3G4/3PK3 w - 1 0");
     }
 }

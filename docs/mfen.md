@@ -88,22 +88,30 @@ Each row below starts from the same position. Black has a one-arrow archer on A1
 
 After `A1A2S D8D7`, Black can return the arrow with `A2A1`. In the last row, `F3C` spends everything in Black's hand, leaving only White's light infantry piece in hand.
 
-### Example 3 — Transferring the crown before shooting
+### Example 3 — Transferring the crown and shooting
 
 ```text
 3kb3/8/8/8/8/8/8/B2PK3 b - 0 0
 ```
 
-White's archer on E8 checks Black's king on E1. Black can play `A1A2SD` to transfer the crown to the prince on D1 and shoot from A1 to A2. Although `D` appears last in the notation, the transfer happens first.
+White's archer on E8 checks Black's king on E1. Black can play `A1A2SD` to transfer the crown to the prince on D1 and shoot from A1 to A2. The transfer and shot count as one move.
 
 ```text
 3kb3/8/8/8/8/8/R7/A2PK3 w - 1 0
 ```
 
+### Example 4 — Protecting an attacked recipient
+
+```text
+k2bb3/8/8/8/8/8/4G3/3PK3 b - 0 0
+```
+
+The D8 archer attacks the prince on D1. The general on E2 shields the king on E1 from the E8 archer. Black can play `E2D2D` to transfer the crown and shield the prince in one action. The former king is now exposed. Neither `E2D2` nor standalone `D` is legal here.
+
 ## Implementation notes
 
 - **HTTP.** The meaning of `mfen` depends on the message. It holds the current position in a game snapshot and a move in a `POST /api/move` request or analysis response. To play a move, send an exact string from the `legal` array returned by `GET /api/game`. The analysis result `resign` means the search returned no best move. It cannot be added to the game record.
-- **Rust.** Parse the position into a `Position`, then call its `read_move` method to decode a move. Check legality separately. To format a move, pass the side to move before the action to `move_to_mfen`. Handle a standalone transfer separately by emitting `"D"`, as the server's `notation` function does.
+- **Rust.** Parse the position into a `Position`, then call its `read_move` method to decode a move. Check legality separately. To format a move, pass the side to move before the action to `move_to_mfen`. This also formats standalone transfers as `D`.
 - **CLI.** Use `position startpos moves B1A3 G7G6` or `position mfen <position> moves <move list>`. The `moves` keyword is required even for an empty list. Each move must match its legal MFEN notation exactly, including the case of piece codes. An invalid position or move rejects the entire command and preserves the previous position.
 
 See [position and move parsing](../crates/alex/src/position.rs), [move formatting](../crates/alex/src/types.rs), [GUI position decoding](../client/src/utils/game.ts), and [CLI input parsing](../crates/alex-cli/src/main.rs).

@@ -21,11 +21,11 @@ See the [README](../README.md#running-the-gui) for setup. In a normal build, `ju
 ## How the GUI plays a move
 
 1. On startup, `App` calls `GET /api/game`. The server's `Game::snapshot` returns the current position, game record, legal moves, check status and a Japanese `repetition` message (`null` while play continues). [connect.ts](../client/src/utils/connect.ts) defines the request helper and response types.
-2. The `Position` class in [game.ts](../client/src/utils/game.ts) decodes the [MFEN](mfen.md) for display. [board.tsx](../client/src/components/board.tsx) filters the server's `legal` array by the selected piece and highlights destinations. The board skips combined crown transfers. Human players use the separate transfer button. The only move choices are moving or shooting with an archer and selecting the arrow load for an archer drop.
+2. The `Position` class in [game.ts](../client/src/utils/game.ts) decodes the [MFEN](mfen.md) for display. [board.tsx](../client/src/components/board.tsx) filters the server's `legal` array by the selected piece and highlights destinations. The transfer button switches the highlighted moves to those with a trailing `D`. The client sends the complete move in one request. The only move choices are moving or shooting with an archer and selecting the arrow load for an archer drop.
 3. `App.commitMove` sends the move and current `revision` to `POST /api/move`. The server checks the revision, then `Game::play` matches the string against the legal moves for the position.
 4. The server records the move together with the side that played it, applies it with `Position::do_move`, increments `current` and `revision`, and returns a new snapshot. The GUI updates Redux and renders the new position.
 
-For the GUI, `Game::legal` adds the standalone crown transfer `D` to the engine's `GenType::Legal` list when allowed. The engine itself generates transfers combined with moves to evade check. See the [rules](rules.md) for the distinction.
+The CLI and server use `Position::playable_moves` to include optional transfers and compatible standalone transfers. Search and perft use `GenType::Legal`. In check, search considers every legal combined transfer. Outside check, it considers a transfer only when the same move without a transfer would expose the crown. This includes moving a pinned piece or returning an arrow. The safety test uses the final position, accounting for a moving recipient, captured attackers and changed lines of attack. See the [rules](rules.md).
 
 ## Game record and current position
 
@@ -121,7 +121,7 @@ Each search shares a table of 2²⁰ slots across iterative deepening passes. A 
 
 ### Checking legality
 
-The CLI and server match each input move against the exact MFEN notation of the moves produced by `MoveList::generate(..., GenType::Legal)`. Both check standalone transfers with `Position::can_demise` and reject moves after repetition. The engine uses `is_legal` to filter generated candidates. Neither `is_legal` nor `is_pseudo_legal` alone validates arbitrary input.
+The CLI and server match each input move against the exact MFEN notation of the moves produced by `Position::playable_moves`. Both reject moves after repetition. The engine uses `is_legal` to filter generated candidates. Neither `is_legal` nor `is_pseudo_legal` alone validates arbitrary input.
 
 ## Checking changes
 
