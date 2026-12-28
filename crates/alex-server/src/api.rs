@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use alex::{
-    eval::STAGE5,
+    eval::HYBRID,
     movegen::{GenType, MoveList},
     position::{Position, Repetition},
     search::search,
@@ -42,7 +42,7 @@ fn black_score(side: Side, value: Value) -> Value {
 impl Evaluation {
     fn new(position: &Position) -> Self {
         Self {
-            static_value: black_score(position.side, STAGE5.evaluate(position)),
+            static_value: black_score(position.side, HYBRID.evaluate(position)),
             search_value: None,
         }
     }
@@ -398,12 +398,12 @@ mod tests {
         let transfer = game.play("D").unwrap();
         assert_eq!(
             transfer.evaluations[1].static_value,
-            STAGE5.evaluate(&game.position)
+            HYBRID.evaluate(&game.position)
         );
         let first = game.play("B1A3").unwrap();
         assert_eq!(
             first.evaluations[2].static_value,
-            -STAGE5.evaluate(&game.position)
+            -HYBRID.evaluate(&game.position)
         );
         let line = game.play("G7G6").unwrap();
         assert_eq!(game.seek(1).unwrap().evaluations, line.evaluations);
@@ -412,7 +412,7 @@ mod tests {
         assert_eq!(&branch.evaluations[..2], &transfer.evaluations);
         assert_eq!(
             branch.evaluations[2].static_value,
-            -STAGE5.evaluate(&game.position)
+            -HYBRID.evaluate(&game.position)
         );
     }
 

@@ -1,6 +1,14 @@
 # NNUE experiments
 
-The CLI and GUI use the embedded [Stage 5 network](../training/nnue/stage5.nnue) for timed search. The trainer uses [Stage 3](../training/nnue/stage3.nnue) for `generate` and `label`. The original pilot's `selfplay` command and the default arena opponent use classical evaluation. Loading a network in Rust only requires the engine crate.
+The CLI and GUI use the embedded [Stage 5 network](../training/nnue/stage5.nnue) with a classical endgame adjustment. The trainer uses [Stage 3](../training/nnue/stage3.nnue) for `generate` and `label`. The original pilot's `selfplay` command and the default arena opponent use classical evaluation. Loading a network in Rust only requires the engine crate.
+
+## Hybrid evaluation
+
+When the network saturates, different continuations can receive identical scores. Timed search and the GUI graph use [the same adjustment](../crates/alex/src/eval.rs) to distinguish progress against the trailing side's crown. The raw NNUE score determines the leader and the weight. The weight is zero through an absolute score of 4,000 and rises linearly to one at 6,000. These thresholds are heuristics.
+
+At full weight the leader receives one sixteenth of its classical material advantage, including pieces in hand. For each destination in the crowned king's or prince's movement pattern, subtract 60 for a potential escape, add 20 per attacking effect and subtract 12 per defending effect other than the crown's own. Count up to two effects per side. An escape estimate uses the current occupancy and attack map, so moving the crown can reveal additional attacks. Each attacking piece except the crown and loose arrows also earns four points per step closer than five squares in Chebyshev distance.
+
+Static scores stay strictly inside the terminal scores of ±20,000. The trainer and the raw `STAGE5` evaluator retain the original network output for comparisons. The network experiments below used the raw models.
 
 ## Stage 5 with a neural teacher and a 1,000-ply limit
 

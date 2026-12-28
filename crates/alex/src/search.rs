@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use super::{
-    eval::{Evaluator, STAGE5},
+    eval::{Evaluator, HYBRID},
     movegen::{GenType, MoveList},
     movepick::{MoveOrdering, MovePicker},
     position::{Position, Repetition},
@@ -42,10 +42,13 @@ impl<'a> TimeKeeper<'a> {
     fn evaluate(&mut self, position: &Position) -> Value {
         match self.evaluator {
             Evaluator::Classical(_) => self.evaluator.evaluate(position),
-            Evaluator::Neural(network) => self
-                .accumulator
-                .get_or_insert_with(|| Box::new(network.accumulator()))
-                .evaluate(position),
+            Evaluator::Neural(network) | Evaluator::Hybrid(network) => {
+                let score = self
+                    .accumulator
+                    .get_or_insert_with(|| Box::new(network.accumulator()))
+                    .evaluate(position);
+                self.evaluator.adjust(position, score)
+            }
         }
     }
 
@@ -73,7 +76,7 @@ impl SearchContext<'_> {
         Self {
             ordering: MoveOrdering::new(),
             table: Table::new(),
-            timer: TimeKeeper::new(duration, &STAGE5),
+            timer: TimeKeeper::new(duration, &HYBRID),
         }
     }
 }
@@ -552,7 +555,7 @@ fn qsearch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eval::{eval, DEFAULT, STAGE3};
+    use crate::eval::{eval, DEFAULT, STAGE3, STAGE5};
 
     const START: &str = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0";
 
@@ -642,16 +645,34 @@ mod tests {
     }
 
     #[test]
-    fn timed_search_uses_stage5_and_preserves_the_classical_baseline() {
+    fn timed_search_uses_hybrid_and_preserves_the_classical_baseline() {
         let position: Position = START.parse().unwrap();
         let mut context = SearchContext::new(Duration::MAX);
-        assert!(std::ptr::eq(context.timer.evaluator, &*STAGE5));
+        assert!(std::ptr::eq(context.timer.evaluator, &*HYBRID));
         assert_eq!(
             context.timer.evaluate(&position),
             STAGE5.evaluate(&position)
         );
         assert!(context.timer.accumulator.is_some());
         assert!(matches!(*DEFAULT, Evaluator::Classical(_)));
+    }
+
+    #[test]
+    fn incremental_search_distinguishes_saturated_endgames() {
+        // Before and after White advances the H-file heavy infantry.
+        let before: Position = "n1ak1h2/n1hpha2/2hl3h/1l4a1/1b1n4/2ngghL1/4h1G1/6GK w R3l5h 0 0"
+            .parse()
+            .unwrap();
+        let after: Position = "n1ak1h2/n1hpha2/2hl4/1l4a1/1b1n3h/2ngghL1/4h2G/6GK w R3l5h 0 0"
+            .parse()
+            .unwrap();
+        assert_eq!(STAGE5.evaluate(&before), STAGE5.evaluate(&after));
+        let mut context = SearchContext::new(Duration::MAX);
+        let first = context.timer.evaluate(&before);
+        let second = context.timer.evaluate(&after);
+        assert_eq!(first, HYBRID.evaluate(&before));
+        assert_eq!(second, HYBRID.evaluate(&after));
+        assert!(second > first);
     }
 
     #[test]
@@ -705,7 +726,7 @@ mod tests {
         let mut position: Position = START.parse().unwrap();
         let mut moves = MoveList::new();
         moves.generate(&position, GenType::Legal);
-        let mut timer = TimeKeeper::new(Duration::MAX, &STAGE5);
+        let mut timer = TimeKeeper::new(Duration::MAX, &HYBRID);
         let mut expected = None;
         let mut best = -VALUE_INF;
         for candidate in moves.slice(0) {

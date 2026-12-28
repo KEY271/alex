@@ -18,7 +18,7 @@ Alex is distributed under the GNU General Public License version 3 (GPL v3) beca
 
 ## Running the GUI
 
-The GUI and CLI use the embedded Stage 5 NNUE for timed search. Inference runs on the CPU and requires no external model files.
+The GUI and CLI combine the embedded Stage 5 NNUE with a [classical endgame adjustment](docs/nnue.md#hybrid-evaluation) for large advantages. Inference runs on the CPU and requires no external model files.
 
 Install stable Rust, Node.js with npm, and just. Run these commands from the repository root.
 
@@ -35,7 +35,7 @@ Open http://127.0.0.1:3001. For development, run `cargo run --release --bin alex
 The Japanese GUI opens in review mode. The two buttons beside the move list are **Reset** and **Analyze**.
 
 - **Play a match.** Choose a human or Alex for Black and White in the top bar, set the search time per move and start from the displayed position. The default is human Black against Alex. When you play White against Alex, the board turns to face you. You can also play locally with two humans or watch two engines. Stop the match to review the record. Reloading the page also returns to review mode.
-- **Read the evaluation graph.** The blue line shows the static Stage 5 NNUE score for each position. Orange dots show the latest completed search at each position, before the suggested move. Positive values favor Black. Hover to inspect a score and click to jump to that position in review mode. The vertical marker tracks the displayed position.
+- **Read the evaluation graph.** The blue line shows the static hybrid score for each position. Orange dots show the latest completed search at each position, before the suggested move. Positive values favor Black. Hover to inspect a score and click to jump to that position in review mode. The vertical marker tracks the displayed position.
 - **Play a move.** Select a piece on the board or in hand, then click a highlighted square. If several moves are possible, choose between moving and shooting or select how many arrows to load into an archer.
 - **Review the game.** Click a move to see the position immediately after it. Use the left and right arrow keys to step through the record, or Home and End to jump to either end. A standalone crown transfer occupies one row and leaves the same player to move.
 - **Change the continuation.** Replaying the next recorded move advances one row. Playing a different move replaces the rest of the record after confirmation.

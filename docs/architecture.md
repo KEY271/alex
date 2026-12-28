@@ -35,7 +35,7 @@ All requests share one `Game` through `Arc<Mutex<Game>>`. Every tab uses the sam
 |---|---|
 | `startpos` | MFEN of the starting position. |
 | `moves` | Entire record, including any continuation after the current position. Stored as `(Move, Side)` pairs and returned as strings. |
-| `evaluations` | One entry per position, starting at index zero. Each contains the Stage 5 `static_value` and an optional `search_value`, both from Black's perspective. |
+| `evaluations` | One entry per position, starting at index zero. Each contains the hybrid `static_value` and an optional `search_value`, both from Black's perspective. |
 | `current` | Number of entries applied from the beginning. Zero denotes the starting position and `moves.len()` the end of the record. |
 | `position` | Result of applying `moves[..current]` to `startpos`. Returned as `mfen`. |
 | `revision` | Version number incremented when playing a move, setting the current index, or setting up a position. |
