@@ -215,61 +215,60 @@ fn qsearch(
         return Some(0);
     }
 
-    // Pruning by an evaluation.
-    let stand_pat = eval(position);
-    if stand_pat >= beta {
-        return Some(stand_pat);
+    // In check we must search evasions, even if the static score exceeds beta.
+    let mut best = if position.checkers() != 0 {
+        -VALUE_INF
+    } else {
+        eval(position)
+    };
+    if best >= beta {
+        return Some(best);
     }
-    let mut alpha = alpha;
-    if stand_pat > alpha {
-        alpha = stand_pat;
-    }
-
-    let mut bestvalue = -VALUE_INF;
-
+    let mut alpha = alpha.max(best);
     let mut picker = MovePicker::qsearch();
-    let mut move_count = 0;
-    loop {
-        let mv = picker.next_move(position);
-        if let Some(mv) = mv {
-            if !position.is_legal(mv) {
-                continue;
-            }
-            move_count += 1;
-
-            position.do_move(mv, None);
-            let child = qsearch(position, -beta, -alpha, ply + 1, keeper);
-            position.undo_move(mv);
-            let ev = -child?;
-
-            if ev > bestvalue {
-                bestvalue = ev;
-            }
-            if ev > alpha {
-                alpha = ev;
-            }
-            if alpha >= beta {
-                break;
-            }
-        } else {
+    while let Some(mv) = picker.next_move(position) {
+        if !position.is_legal(mv) {
+            continue;
+        }
+        position.do_move(mv, None);
+        let child = qsearch(position, -beta, -alpha, ply + 1, keeper);
+        position.undo_move(mv);
+        best = best.max(-child?);
+        alpha = alpha.max(best);
+        if alpha >= beta {
             break;
         }
     }
 
-    Some(if move_count == 0 {
-        if position.checkers() != 0 {
-            -VALUE_WIN
-        } else {
-            stand_pat
-        }
-    } else {
-        bestvalue
-    })
+    // Only a checked position without legal evasions has no candidate score.
+    Some(if best == -VALUE_INF { -VALUE_WIN } else { best })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiescence_can_decline_a_losing_capture() {
+        let mut position: Position = "8/8/8/8/3k4/2l5/8/1N5K b - 0 0".parse().unwrap();
+        let expected = eval(&position);
+        let mut keeper = TimeKeeper::new(Duration::MAX);
+        assert_eq!(
+            qsearch(&mut position, -VALUE_INF, VALUE_INF, 0, &mut keeper),
+            Some(expected)
+        );
+        assert!(keeper.nodes > 1);
+    }
+
+    #[test]
+    fn check_prevents_a_stand_pat_cutoff() {
+        let mut position: Position = "3kb3/8/8/8/8/8/8/B2PK3 b - 0 0".parse().unwrap();
+        assert_ne!(position.checkers(), 0);
+        let beta = eval(&position);
+        let mut keeper = TimeKeeper::new(Duration::MAX);
+        qsearch(&mut position, -VALUE_INF, beta, 0, &mut keeper).unwrap();
+        assert!(keeper.nodes > 1);
+    }
 
     #[test]
     fn checks_time_every_256_nodes() {
