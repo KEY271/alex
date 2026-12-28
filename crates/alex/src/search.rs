@@ -26,6 +26,8 @@ pub struct SearchStats {
     pub probcut_probes: u64,
     pub probcut_verifications: u64,
     pub probcut_cutoffs: u64,
+    pub singular_probes: u64,
+    pub singular_extensions: u64,
     pub beta_cutoffs: u64,
     pub first_move_cutoffs: u64,
     pub lmr_probes: u64,
@@ -169,6 +171,7 @@ impl Corrections {
 
 struct SearchContext<'a> {
     corrections: Corrections,
+    singular_busy: bool,
     null_disabled: bool,
     timer: TimeKeeper<'a>,
     ordering: MoveOrdering,
@@ -178,6 +181,7 @@ struct SearchContext<'a> {
 impl SearchContext<'_> {
     fn new(duration: Duration) -> Self {
         Self {
+            singular_busy: false,
             null_disabled: false,
             corrections: Corrections::new(),
             ordering: MoveOrdering::new(),
@@ -237,6 +241,7 @@ fn training_context(nodes: u64, evaluator: &Evaluator) -> SearchContext<'_> {
             limit: nodes,
             ..TimeKeeper::new(Duration::MAX, evaluator)
         },
+        singular_busy: false,
         null_disabled: false,
         corrections: Corrections::new(),
         ordering: MoveOrdering::new(),
@@ -532,6 +537,52 @@ impl Node<'_> {
         result
     }
 
+    // Search every alternative at the exclusion node without probing or
+    // overwriting the unrestricted bound. Allow one extension per path.
+    fn singular(
+        self,
+        position: &mut Position,
+        context: &mut SearchContext,
+        entry: Entry,
+        mv: Move,
+    ) -> Option<bool> {
+        if self.depth < 6
+            || self.depth + self.ply >= MAX_MOVE
+            || context.singular_busy
+            || context.null_disabled
+        {
+            return Some(false);
+        }
+        let Some(score) = entry.singular_score(position.table_keys().1, self.depth, mv) else {
+            return Some(false);
+        };
+        let threshold = score - 24 * self.depth as Value;
+        if threshold <= -VALUE_WIN + 1 {
+            return Some(false);
+        }
+        context.timer.stats.singular_probes += 1;
+        let probe = Node {
+            depth: (self.depth - 1) / 2,
+            pv: &[],
+            cut_node: false,
+            ..self
+        };
+        let saved = context.timer.static_scores[self.ply];
+        context.singular_busy = true;
+        let alternative = normal_search(
+            position,
+            threshold - 1,
+            threshold,
+            probe,
+            context,
+            &mut Line::new(),
+            Some(mv),
+        );
+        context.singular_busy = false;
+        context.timer.static_scores[self.ply] = saved;
+        Some(alternative? < threshold)
+    }
+
     // A tactical scout must clear a raised threshold twice. Do not publish
     // the result as a full-depth table bound.
     fn probcut(
@@ -788,7 +839,7 @@ fn search_node(
         &mut context.timer.visited,
         crate::position::history_bit(position.table_keys().0),
     );
-    let result = normal_search(position, alpha, beta, node, context, pline);
+    let result = normal_search(position, alpha, beta, node, context, pline, None);
     context.timer.visited |= parent;
     result
 }
@@ -800,6 +851,7 @@ fn normal_search(
     node: Node<'_>,
     context: &mut SearchContext,
     pline: &mut Line,
+    excluded: Option<Move>,
 ) -> Option<Value> {
     let Node { depth, ply, pv, .. } = node;
     context.timer.visit_node(ply)?;
@@ -808,8 +860,12 @@ fn normal_search(
         return Some(result.score(position.side));
     }
     let (key, history_key) = position.table_keys();
-    let hit = context.table.probe(key);
-    context.timer.stats.tt_probes += 1;
+    let hit = if excluded.is_none() {
+        context.timer.stats.tt_probes += 1;
+        context.table.probe(key)
+    } else {
+        None
+    };
     context.timer.stats.tt_hits += u64::from(hit.is_some());
     if let Some((value, changed)) =
         hit.and_then(|entry| entry.scout_cutoff(position, depth, alpha, beta))
@@ -821,7 +877,8 @@ fn normal_search(
     }
     // A deep scout with no ordering hint gets a smaller budget. Propagate
     // the effective depth to every pruning rule and the stored bound.
-    let node = if depth >= 5
+    let node = if excluded.is_none()
+        && depth >= 5
         && ply >= 2
         && beta == alpha + 1
         && alpha > -VALUE_WIN
@@ -862,12 +919,13 @@ fn normal_search(
     let pv_node = beta != alpha + 1;
     let mut quiet_limit = usize::MAX;
     while let Some(mv) = picker.next_ordered(position, Some((&context.ordering, ply))) {
-        if !position.is_legal(mv) {
+        if excluded == Some(mv) || !position.is_legal(mv) {
             continue;
         }
 
         // Wait for a legal move: even outside check, immobility is a loss.
-        if index == 0 {
+        let mut extend = false;
+        if index == 0 && excluded.is_none() {
             let Some(limit) =
                 node.quiet_limit(position, Window { alpha, beta }, &mut context.timer)
             else {
@@ -878,6 +936,9 @@ fn normal_search(
                 || node.probcut(position, Window { alpha, beta }, context)?
             {
                 return Some(beta);
+            }
+            if let Some(entry) = hit {
+                extend = node.singular(position, context, entry, mv)?;
             }
         }
 
@@ -890,7 +951,8 @@ fn normal_search(
         position.do_move(mv, None);
         // Preserve the first legal reply and any move that could escape a
         // proven loss. SEE uses the board after the capture (including shots).
-        if index > 0
+        if excluded.is_none()
+            && index > 0
             && !pv_node
             && depth <= 3
             && ply >= 2
@@ -915,7 +977,7 @@ fn normal_search(
             && !is_demise(mv);
         let mode = if index == 0 {
             Probe::First
-        } else if quiet {
+        } else if quiet && excluded.is_none() {
             quiets += 1;
             if quiets > quiet_limit
                 && bestvalue > -VALUE_WIN
@@ -931,7 +993,17 @@ fn normal_search(
         } else {
             Probe::Scout(0)
         };
-        let score = node.search_child(
+        let effective = if extend {
+            context.timer.stats.singular_extensions += 1;
+            context.singular_busy = true;
+            Node {
+                depth: depth + 1,
+                ..node
+            }
+        } else {
+            node
+        };
+        let score = effective.search_child(
             position,
             context,
             Window { alpha, beta },
@@ -939,6 +1011,9 @@ fn normal_search(
             mode,
             &mut line,
         );
+        if extend {
+            context.singular_busy = false;
+        }
         // Unwind even on timeout during a full-depth re-search.
         position.undo_move(mv);
         let ev = score?;
@@ -957,7 +1032,7 @@ fn normal_search(
                 pline.size = line.size + 1;
             }
         }
-        if !in_check && (alpha >= beta || !pv_node) {
+        if excluded.is_none() && !in_check && (alpha >= beta || !pv_node) {
             context
                 .ordering
                 .record_probe(position, ply, depth, mv, alpha >= beta);
@@ -969,6 +1044,9 @@ fn normal_search(
         }
     }
 
+    if excluded.is_some() {
+        return Some(bestvalue.max(-VALUE_WIN));
+    }
     if let Some(mv) = best_move {
         if best_quiet
             && depth >= 2
@@ -1348,6 +1426,35 @@ mod tests {
             assert_eq!((lines[index].0, lines[index].1), (best.0, best.1));
             assert_eq!(lines[index].2.size, node.depth - 1);
             assert!(context.timer.seldepth >= node.depth);
+        }
+    }
+
+    #[test]
+    fn singular_probe_excludes_the_hint_and_preserves_the_original_bound() {
+        let mut p: Position = START.parse().unwrap();
+        let key = p.table_keys().0;
+        let mv = p.read_move("A2A3".into()).unwrap();
+        let node = Node {
+            depth: 6,
+            ply: 2,
+            pv: &[],
+            cut_node: false,
+        };
+        for (budget, score, expected) in [
+            (0, 15000, None),
+            (10000, 15000, Some(true)),
+            (10000, -15000, Some(false)),
+        ] {
+            let mut ctx = training_context(budget, &HYBRID);
+            let entry = Entry::new(key, 0, 5, mv, score, -VALUE_INF, VALUE_INF);
+            ctx.table.store(entry);
+            assert_eq!(node.singular(&mut p, &mut ctx, entry, mv), expected);
+            assert!(!ctx.singular_busy);
+            assert_eq!(p.to_string(), START);
+            assert_eq!(
+                ctx.table.probe(key).unwrap().singular_score(0, 6, mv),
+                Some(score)
+            );
         }
     }
 

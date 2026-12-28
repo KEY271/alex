@@ -50,6 +50,16 @@ impl Entry {
         }
     }
 
+    /// A sufficiently deep lower or exact bound can identify an extension candidate.
+    pub(crate) fn singular_score(self, history: u64, depth: usize, mv: Move) -> Option<Value> {
+        (self.history_key == history
+            && self.mv == mv
+            && self.bound != Bound::Upper
+            && self.depth as usize + 3 >= depth
+            && self.value.abs() < crate::types::VALUE_WIN)
+            .then_some(self.value)
+    }
+
     // Only scouts may reuse bounds across paths. The caller also propagates
     // visited keys through table hits so that dependencies are transitive.
     pub(crate) fn scout_cutoff(
