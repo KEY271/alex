@@ -164,7 +164,7 @@ pub fn search_candidates(
         for m in moves.slice(0) {
             // Index zero forces a full search within [kth best, +infinity].
             let Some(score) =
-                node.search_move(position, &mut context, window, m.mv, 0, &mut Line::new())
+                node.search_root_move(position, &mut context, window, m.mv, 0, &mut Line::new())
             else {
                 return completed;
             };
@@ -297,22 +297,59 @@ struct Node<'a> {
     pv: &'a [Move],
 }
 
+enum Probe {
+    First,
+    Scout(usize),
+}
+
 impl Node<'_> {
-    // Only reduce late ordinary moves. A shot, transfer, drop, return or
-    // supply can change threats even when it captures nothing.
-    fn can_reduce(self, position: &Position, mv: Move, index: usize) -> bool {
-        self.ply > 0
-            && self.depth >= 3
-            && index >= 3
-            && position.checkers() == 0
-            && get_capture(mv) == PieceType::None
-            && get_move_type(mv) == MoveType::Normal
-            && !is_demise(mv)
+    // None means a reverse futility cutoff. Otherwise the first move is
+    // always searched, and the limit counts only subsequent quiet moves.
+    fn quiet_limit(
+        self,
+        position: &Position,
+        window: Window,
+        timer: &mut TimeKeeper,
+    ) -> Option<usize> {
+        let Window { alpha, beta } = window;
+        // Preserve root replies, check evasions and sparse endings where
+        // being forced to move can invalidate the static evaluation.
+        if self.ply < 2
+            || self.depth > 4
+            || beta != alpha + 1
+            || position.checkers() != 0
+            || position.sides[position.side as usize].count_ones() <= 1
+            || alpha <= -VALUE_WIN + 1
+            || beta >= VALUE_WIN - 1
+        {
+            return Some(usize::MAX);
+        }
+        let eval = timer.evaluate(position);
+        if eval >= beta + 220 * self.depth as Value {
+            None
+        } else if eval.saturating_add(240 * self.depth as Value) <= alpha {
+            Some(self.depth)
+        } else {
+            Some(3 + self.depth * self.depth)
+        }
     }
 
-    // Search the first candidate with the full window. Later candidates only
-    // need to beat alpha before we spend time finding their exact score.
-    fn search_move(
+    // Scale with depth and move number. Give special moves and wide
+    // windows one extra ply each, and always leave at least one reply.
+    fn reduction(self, mv: Move, index: usize, pv_node: bool) -> usize {
+        if self.depth < 3 || index < 3 {
+            return 0;
+        }
+        let special = get_move_type(mv) != MoveType::Normal;
+        let scale = self.depth * (index + 1);
+        let reduction =
+            1 + usize::from(scale >= 36) + usize::from(scale >= 100) + usize::from(scale >= 240);
+        reduction
+            .saturating_sub(usize::from(pv_node) + usize::from(special))
+            .min(self.depth - 2)
+    }
+
+    fn search_root_move(
         self,
         position: &mut Position,
         context: &mut SearchContext,
@@ -321,38 +358,54 @@ impl Node<'_> {
         index: usize,
         line: &mut Line,
     ) -> Option<Value> {
+        let mode = if index == 0 {
+            Probe::First
+        } else {
+            Probe::Scout(0)
+        };
+        position.do_move(mv, None);
+        let score = self.search_child(position, context, window, mv, mode, line);
+        position.undo_move(mv);
+        score
+    }
+
+    // Search the first candidate with the full window. Later candidates only
+    // need to beat alpha before we spend time finding their exact score.
+    fn search_child(
+        self,
+        position: &mut Position,
+        context: &mut SearchContext,
+        window: Window,
+        mv: Move,
+        mode: Probe,
+        line: &mut Line,
+    ) -> Option<Value> {
         let Window { alpha, beta } = window;
         let child = Node {
             depth: self.depth - 1,
             ply: self.ply + 1,
             pv: self.pv.strip_prefix(&[mv]).unwrap_or_default(),
         };
-        // Keep the full depth at PV nodes, including PVS re-searches.
-        let candidate = beta == alpha + 1 && self.can_reduce(position, mv, index);
-        position.do_move(mv, None);
-        let reduce = candidate && position.checkers() == 0;
         let mut probe = |upper: Value, node: Node<'_>| {
             search_node(position, -upper, -alpha, node, context, line).map(|v| -v)
         };
-        let score = if index == 0 {
+        let Probe::Scout(reduction) = mode else {
+            return probe(beta, child);
+        };
+        let scout = Node {
+            depth: child.depth - reduction,
+            ..child
+        };
+        let mut score = probe(alpha + 1, scout)?;
+        // Verify any reduced fail-high before accepting a cutoff.
+        if reduction > 0 && score > alpha {
+            score = probe(alpha + 1, child)?;
+        }
+        if score > alpha && score < beta {
             probe(beta, child)
         } else {
-            let mut scout = child;
-            if reduce {
-                scout.depth -= 1;
-            }
-            let score = probe(alpha + 1, scout);
-            // Verify a reduced fail-high even when it appears to cut off.
-            // For LMR the original window is itself a zero window.
-            if score.is_some_and(|v| v > alpha && (reduce || v < beta)) {
-                probe(beta, child)
-            } else {
-                score
-            }
-        };
-        // Always unwind the move, including timeouts during a re-search.
-        position.undo_move(mv);
-        score
+            Some(score)
+        }
     }
 }
 
@@ -409,7 +462,7 @@ fn search_root(
         }
         let mut line = Line::new();
         let mv = moves.at(i).mv;
-        let ev = node.search_move(position, context, window, mv, i, &mut line)?;
+        let ev = node.search_root_move(position, context, window, mv, i, &mut line)?;
         vec.push((mv, ev, line));
         window.alpha = window.alpha.max(ev);
         if window.alpha >= window.beta {
@@ -454,19 +507,56 @@ fn search_node(
         MovePicker::for_search(position, pv.first().copied(), hit.map(|entry| entry.mv));
     let mut best_move = None;
     let mut index = 0;
+    let mut quiets = 0;
+    let in_check = position.checkers() != 0;
+    let pv_node = beta != alpha + 1;
+    let mut quiet_limit = usize::MAX;
     while let Some(mv) = picker.next_ordered(position, Some((&context.ordering, ply))) {
         if !position.is_legal(mv) {
             continue;
         }
 
-        let ev = node.search_move(
+        // Wait for a legal move: even outside check, immobility is a loss.
+        if index == 0 {
+            let Some(limit) =
+                node.quiet_limit(position, Window { alpha, beta }, &mut context.timer)
+            else {
+                return Some(beta);
+            };
+            quiet_limit = limit;
+        }
+
+        position.do_move(mv, None);
+        let quiet = !in_check
+            && position.checkers() == 0
+            && get_capture(mv) == PieceType::None
+            && !is_demise(mv);
+        let mode = if index == 0 {
+            Probe::First
+        } else if quiet {
+            quiets += 1;
+            if quiets > quiet_limit
+                && bestvalue > -VALUE_WIN
+                && position.search_repetition(ply + 1).is_none()
+            {
+                position.undo_move(mv);
+                continue;
+            }
+            Probe::Scout(node.reduction(mv, index, pv_node))
+        } else {
+            Probe::Scout(0)
+        };
+        let score = node.search_child(
             position,
             context,
             Window { alpha, beta },
             mv,
-            index,
+            mode,
             &mut line,
-        )?;
+        );
+        // Unwind even on timeout during a full-depth re-search.
+        position.undo_move(mv);
+        let ev = score?;
         index += 1;
 
         if ev > bestvalue {
@@ -791,24 +881,86 @@ mod tests {
     }
 
     #[test]
-    fn only_late_ordinary_quiet_moves_can_be_reduced() {
+    fn reductions_scale_with_depth_and_move_order() {
         let position: Position = "3k4/8/8/8/8/8/R7/B2PK3 b R2A 0 0".parse().unwrap();
         let node = Node {
-            depth: 3,
+            depth: 6,
             ply: 1,
             pv: &[],
         };
         let quiet = position.read_move("E1E2".into()).unwrap();
-        assert!(node.can_reduce(&position, quiet, 3));
-        assert!(!node.can_reduce(&position, quiet, 2));
-        assert!(!Node { ply: 0, ..node }.can_reduce(&position, quiet, 3));
-        assert!(!Node { depth: 2, ..node }.can_reduce(&position, quiet, 3));
-        for action in ["A1B1S", "F3C", "A2A1", "A1R", "E1E2D"] {
-            let mv = position.read_move(action.into()).unwrap();
-            assert!(!node.can_reduce(&position, mv, 3), "{action}");
+        assert_eq!(node.reduction(quiet, 2, false), 0);
+        assert_eq!(node.reduction(quiet, 3, false), 1);
+        assert_eq!(node.reduction(quiet, 20, false), 3);
+        assert_eq!(node.reduction(quiet, 20, true), 2);
+        for depth in [2, 3] {
+            assert_eq!(
+                Node { depth, ..node }.reduction(quiet, 100, false),
+                depth - 2
+            );
         }
-        let checked: Position = "3kb3/8/8/8/8/8/8/B2PK3 b - 0 0".parse().unwrap();
-        assert!(!node.can_reduce(&checked, checked.read_move("E1F1".into()).unwrap(), 3));
+        for action in ["A1B1S", "F3C", "A2A1", "A1R"] {
+            let mv = position.read_move(action.into()).unwrap();
+            assert_eq!(node.reduction(mv, 3, false), 0, "{action}");
+            assert_eq!(node.reduction(mv, 20, false), 2, "{action}");
+        }
+    }
+
+    #[test]
+    fn reverse_futility_requires_a_legal_move_and_a_quiet_zero_window() {
+        let node = Node {
+            depth: 1,
+            ply: 2,
+            pv: &[],
+        };
+        for (mfen, width, cutoff) in [
+            (START, 1, true),
+            (START, 2, false),
+            ("3kb3/8/8/8/8/8/8/B2PK3 b - 0 0", 1, false),
+        ] {
+            let mut p: Position = mfen.parse().unwrap();
+            let mut context = training_context(1000, &HYBRID);
+            let beta = HYBRID.evaluate(&p) - 300;
+            let value = search_node(
+                &mut p,
+                beta - width,
+                beta,
+                node,
+                &mut context,
+                &mut Line::new(),
+            );
+            assert!(value.is_some());
+            assert_eq!(context.timer.nodes == 1, cutoff);
+            assert_eq!(p.to_string(), mfen);
+        }
+
+        // The enemy king covers A2 and B2, and a knight covers B1.
+        let mut p: Position = "8/8/8/8/8/1k6/3n4/K6R b - 0 0".parse().unwrap();
+        assert_eq!(p.checkers(), 0);
+        let mut context = training_context(1000, &HYBRID);
+        assert_eq!(
+            search_node(&mut p, -15001, -15000, node, &mut context, &mut Line::new()),
+            Some(-VALUE_WIN)
+        );
+    }
+
+    #[test]
+    fn late_quiet_pruning_keeps_a_mating_check() {
+        // The king covers A7 and B7, and the knight on D7 covers B8.
+        // D5C7 mates after the quiet king moves exhaust the limit.
+        let mut p: Position = "k7/3N4/1K6/3N4/8/8/8/8 b - 0 0".parse().unwrap();
+        let original = p.clone();
+        let node = Node {
+            depth: 1,
+            ply: 2,
+            pv: &[],
+        };
+        let mut context = training_context(1000, &HYBRID);
+        let score =
+            search_node(&mut p, 15000, 15001, node, &mut context, &mut Line::new()).unwrap();
+        assert_eq!(score, VALUE_WIN);
+        assert_eq!(context.timer.nodes, 4);
+        assert!(p == original);
     }
 
     #[test]
@@ -823,20 +975,21 @@ mod tests {
         for (alpha, beta, expected_depth) in [
             (VALUE_WIN - 1, VALUE_WIN, 1),
             (-VALUE_WIN, -VALUE_WIN + 1, 2),
-            (VALUE_WIN - 2, VALUE_WIN, 2),
+            (VALUE_WIN - 2, VALUE_WIN, 1),
         ] {
             let mut context = SearchContext::new(Duration::MAX);
+            position.do_move(mv, None);
             let score = node
-                .search_move(
+                .search_child(
                     &mut position,
                     &mut context,
                     Window { alpha, beta },
                     mv,
-                    3,
+                    Probe::Scout(1),
                     &mut Line::new(),
                 )
                 .unwrap();
-            position.do_move(mv, None);
+
             let (key, history_key) = position.table_keys();
             let entry = context.table.probe(key).unwrap();
             position.undo_move(mv);
@@ -859,7 +1012,7 @@ mod tests {
             ply: 0,
             pv: &[],
         };
-        let score = node.search_move(
+        let score = node.search_root_move(
             &mut position,
             &mut context,
             Window::FULL,
