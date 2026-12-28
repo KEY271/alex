@@ -64,13 +64,20 @@ impl Entry {
 
 pub(crate) struct Table {
     entries: Vec<Option<Entry>>,
+    occupied: usize,
 }
 
 impl Table {
     pub(crate) fn new() -> Self {
         Self {
             entries: vec![None; SLOTS],
+            occupied: 0,
         }
+    }
+
+    /// Fraction of occupied slots, in parts per thousand.
+    pub(crate) fn hashfull(&self) -> usize {
+        self.occupied * 1000 / SLOTS
     }
 
     pub(crate) fn probe(&self, key: u64) -> Option<Entry> {
@@ -85,6 +92,8 @@ impl Table {
             {
                 return;
             }
+        } else {
+            self.occupied += 1;
         }
         *slot = Some(entry);
     }
@@ -123,5 +132,6 @@ mod tests {
         table.store(Entry::new(other, 4, 4, 5, 0, 10));
         assert_eq!(table.probe(other).unwrap().mv, 4);
         assert!(table.probe(0).is_none());
+        assert_eq!(table.occupied, 1);
     }
 }

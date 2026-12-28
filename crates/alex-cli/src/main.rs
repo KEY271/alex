@@ -119,7 +119,15 @@ fn main() {
                     if let Some(position) = &mut position {
                         let mv = search(position, time);
                         if let Some(info) = mv {
-                            println!("info depth {}", info.depth);
+                            println!(
+                                "info depth {} seldepth {} nodes {} nps {} time {} hashfull {}",
+                                info.depth,
+                                info.seldepth,
+                                info.nodes,
+                                info.nps,
+                                info.elapsed.as_millis(),
+                                info.hashfull
+                            );
                             println!("info score cp {}", info.value);
                             println!("bestmove {}", move_to_mfen(info.mv, position.side));
                         } else {

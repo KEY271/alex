@@ -172,9 +172,7 @@ function App() {
                                 setResult(null);
                             }}
                         />
-                        <div>{(remaining ?? 0).toFixed(1)}s</div>
-                        <div>評価値: {result?.value ?? 0}</div>
-                        <div>深さ: {result?.depth ?? 0}</div>
+                        {remaining !== null && <div>残り {remaining.toFixed(1)} 秒</div>}
                     </div>
                     <div className="h-full min-w-0 grow">
                         <div className="h-full w-full overflow-y-scroll border border-black" aria-live="polite">
@@ -193,6 +191,20 @@ function App() {
                                       <>
                                           <div>
                                               {result.at ? result.at + " 手目の局面" : "開始局面"} ・ {result.side}視点
+                                          </div>
+                                          <div
+                                              className="flex flex-wrap gap-x-4 bg-slate-50 px-2 py-1 text-sm
+                                                tabular-nums">
+                                              <span>評価値 {result.value}</span>
+                                              <span title="完了した深さ / 静止探索を含むその反復の最大手数">
+                                                  深さ {result.depth} / {result.seldepth}
+                                              </span>
+                                              <span>探索時間 {(result.elapsed_ms / 1000).toFixed(2)} 秒</span>
+                                              <span>探索局面数 {result.nodes.toLocaleString("ja-JP")}</span>
+                                              <span title="1秒あたりの探索局面数">
+                                                  NPS {result.nps.toLocaleString("ja-JP")}
+                                              </span>
+                                              <span>ハッシュ使用率 {(result.hashfull / 10).toFixed(1)}%</span>
                                           </div>
                                           <div className="pv">
                                               {[result.mfen, ...result.pv].map(moveName).join(" ")}

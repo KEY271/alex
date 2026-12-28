@@ -206,6 +206,11 @@ pub struct Go {
 pub struct Bestmove {
     mfen: String,
     depth: usize,
+    seldepth: usize,
+    nodes: u64,
+    nps: u64,
+    elapsed_ms: u64,
+    hashfull: usize,
     value: Value,
     root_moves: Vec<(String, Value)>,
     pv: Vec<String>,
@@ -240,6 +245,11 @@ pub async fn post_bestmove(
     let mut best = Bestmove {
         mfen: "resign".into(),
         depth: 0,
+        seldepth: 0,
+        nodes: 0,
+        nps: 0,
+        elapsed_ms: 0,
+        hashfull: 0,
         value: 0,
         root_moves: vec![],
         pv: vec![],
@@ -247,6 +257,11 @@ pub async fn post_bestmove(
     if let Some(info) = info {
         best.mfen = notation(info.mv, side);
         best.depth = info.depth;
+        best.seldepth = info.seldepth;
+        best.nodes = info.nodes;
+        best.nps = info.nps;
+        best.elapsed_ms = info.elapsed.as_millis() as u64;
+        best.hashfull = info.hashfull;
         best.value = info.value;
         for (mv, value, line) in info.root_moves {
             best.root_moves.push((notation(mv, side), value));
@@ -326,6 +341,9 @@ mod tests {
         assert_eq!(game.revision, 0);
         assert!(game.moves.is_empty());
         assert!(result.depth > 0);
+        assert!(result.seldepth >= result.depth);
+        assert!(result.nodes > 0 && result.nps > 0);
+        assert!(result.elapsed_ms > 0 && result.hashfull <= 1000);
         assert!(game.play(&result.mfen).is_ok());
         for mv in &result.pv {
             assert!(game.play(mv).is_ok(), "invalid PV move {mv}");

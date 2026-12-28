@@ -11,6 +11,11 @@ export type Game = {
 export type Analysis = {
     mfen: string;
     depth: number;
+    seldepth: number;
+    nodes: number;
+    nps: number;
+    elapsed_ms: number;
+    hashfull: number;
     value: number;
     pv: string[];
 };

@@ -62,7 +62,9 @@ The Analyze button sends the time limit (0.1–100 seconds) and revision to `POS
 1. Under the game lock, the server clones the current position and records the revision. If the request supplies an explicit `mfen`, the server parses that position instead.
 2. The server releases the lock and runs `search` with `spawn_blocking`. Search makes and unmakes moves only on the analysis position.
 3. After the search, the server checks the revision again. If the record or current index changed, it returns HTTP 409.
-4. The response includes the best move in `mfen`, the subsequent principal variation in `pv`, the score from the perspective of the side to move in `value`, and the search depth in `depth`. The GUI prepends the best move to the variation for display.
+4. The response includes the best move in `mfen`, the subsequent principal variation in `pv`, and the score from the perspective of the side to move in `value`. The GUI prepends the best move to the variation for display. Scores for other moves in `root_moves` may be upper bounds.
+
+The API and CLI report `depth` for the last completed iteration and `seldepth` for the deepest ply visited in that iteration, including quiescence. Total visits (`nodes`), nodes per second (`nps`), and elapsed milliseconds (`elapsed_ms` in the API, `time` in the CLI) include retries and interrupted work. The timer starts after evaluation and search table initialization. The GUI converts table occupancy (`hashfull`) from parts per thousand to a percentage.
 
 Play best move reuses the current analysis or runs a new search, then follows the usual move submission path. If the root position has no legal moves or the first search iteration fails to finish in time, `search` returns `None`. The API result `resign` alone therefore cannot establish checkmate.
 
@@ -91,6 +93,14 @@ Play best move reuses the current analysis or runs a new search, then follows th
 - `states` stores a stack of information including checking pieces and blockers shielding the king or prince. It starts with one entry, grows by one for each move including a standalone transfer, and shrinks by one on undo.
 
 Changing only `grid` leaves the other representations inconsistent. When changing the effects of a move, check `do_move` and `undo_move` together. Both search and history navigation depend on this pair.
+
+### Iterative deepening
+
+Each completed iteration supplies the preferred line and score for the next depth. A timeout unwinds all moves and preserves the last completed result.
+
+- **Aspiration windows.** Starting at depth four, the initial window extends 80 points on either side of the previous score. A fail-low or fail-high widens the corresponding side and retries the same depth. The widening increment doubles after each failure.
+- **Principal variation search (PVS).** The first legal move uses the current window. Later moves use a zero window between alpha and alpha + 1. A score strictly inside the original window triggers a search with that window to establish the score and continuation.
+- **Late move reductions (LMR).** At non-root nodes with a zero window and at least three plies remaining, the fourth and later legal moves may be searched one ply shallower. Only ordinary non-capturing moves without a crown transfer qualify. Checks and evasions always retain full depth. A reduced score above alpha must pass a full-depth search before it can cause a cutoff. A reduced fail-low can miss a stronger move, so fixed-depth results can differ from exhaustive search.
 
 ### Position identity and transpositions
 

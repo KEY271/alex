@@ -6,13 +6,17 @@ use super::{
     movepick::{MoveOrdering, MovePicker},
     position::Position,
     tt::{Entry, Table},
-    types::{get_capture, Move, PieceType, Value, MAX_PLY, VALUE_INF, VALUE_WIN},
+    types::{
+        get_capture, get_move_type, is_demise, Move, MoveType, PieceType, Value, MAX_PLY,
+        VALUE_INF, VALUE_WIN,
+    },
 };
 
 struct TimeKeeper {
     start: Instant,
     duration: Duration,
     nodes: u64,
+    seldepth: usize,
 }
 
 impl TimeKeeper {
@@ -21,6 +25,7 @@ impl TimeKeeper {
             start: Instant::now(),
             duration,
             nodes: 0,
+            seldepth: 0,
         }
     }
 
@@ -28,9 +33,10 @@ impl TimeKeeper {
         self.start.elapsed() >= self.duration
     }
 
-    fn visit_node(&mut self) -> Option<()> {
+    fn visit_node(&mut self, ply: usize) -> Option<()> {
         self.nodes += 1;
-        if self.nodes % 256 == 0 && self.expired() {
+        self.seldepth = self.seldepth.max(ply);
+        if self.nodes.is_multiple_of(256) && self.expired() {
             return None;
         }
         Some(())
@@ -41,7 +47,6 @@ struct SearchContext {
     timer: TimeKeeper,
     ordering: MoveOrdering,
     table: Table,
-    root_depth: usize,
 }
 
 impl SearchContext {
@@ -50,7 +55,6 @@ impl SearchContext {
             ordering: MoveOrdering::new(),
             table: Table::new(),
             timer: TimeKeeper::new(duration),
-            root_depth: 0,
         }
     }
 }
@@ -58,7 +62,17 @@ impl SearchContext {
 pub struct SearchInfo {
     pub mv: Move,
     pub depth: usize,
+    /// Maximum ply visited in the last completed iteration, including quiescence.
+    pub seldepth: usize,
+    /// Search visits across all iterations, including re-searches and timeouts.
+    pub nodes: u64,
+    pub nps: u64,
+    pub elapsed: Duration,
+    /// Occupied transposition table slots in parts per thousand.
+    pub hashfull: usize,
     pub value: Value,
+    /// Only the selected move is guaranteed to have a full principal variation.
+    /// Other scores may be upper bounds from zero-window searches.
     pub root_moves: Vec<(Move, Value, Vec<Move>)>,
 }
 
@@ -73,31 +87,41 @@ pub fn search(position: &mut Position, time: f64) -> Option<SearchInfo> {
     let mut context = SearchContext::new(Duration::try_from_secs_f64(time).ok()?);
     let mut pv = Vec::new();
     let mut result = None;
+    let mut previous = 0;
     for depth in 1..=MAX_MOVE {
-        context.root_depth = depth;
-        let Some(lines) = search_root(&moves, position, &mut context, &pv) else {
+        context.timer.seldepth = 0;
+        let node = Node {
+            depth,
+            ply: 0,
+            pv: &pv,
+        };
+        let Some((lines, index)) = search_iteration(&moves, position, &mut context, node, previous)
+        else {
             break;
         };
         if context.timer.expired() {
             break;
         }
 
-        // Keep the first move on ties. A later score may be an upper bound.
-        let (index, best) = lines
-            .iter()
-            .enumerate()
-            .rev()
-            .max_by_key(|(_, entry)| entry.1)?;
+        let best = &lines[index];
+        previous = best.1;
         moves.slice_mut(0)[..=index].rotate_right(1);
         pv.clear();
         pv.push(best.0);
         pv.extend_from_slice(best.2.as_slice());
-        result = Some((depth, best.0, best.1, lines));
+        result = Some((depth, context.timer.seldepth, best.0, best.1, lines));
     }
-    let (depth, mv, value, lines) = result?;
+    let (depth, seldepth, mv, value, lines) = result?;
+    let elapsed = context.timer.start.elapsed();
+    let nodes = context.timer.nodes;
     Some(SearchInfo {
         mv,
         depth,
+        seldepth,
+        nodes,
+        nps: (nodes as f64 / elapsed.as_secs_f64()) as u64,
+        elapsed,
+        hashfull: context.table.hashfull(),
         value,
         root_moves: lines
             .into_iter()
@@ -126,35 +150,143 @@ impl Line {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Window {
+    alpha: Value,
+    beta: Value,
+}
+
+impl Window {
+    const FULL: Self = Self {
+        alpha: -VALUE_INF,
+        beta: VALUE_INF,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct Node<'a> {
+    depth: usize,
+    ply: usize,
+    pv: &'a [Move],
+}
+
+impl Node<'_> {
+    // Only reduce late ordinary moves. A shot, transfer, drop, return or
+    // supply can change threats even when it captures nothing.
+    fn can_reduce(self, position: &Position, mv: Move, index: usize) -> bool {
+        self.ply > 0
+            && self.depth >= 3
+            && index >= 3
+            && position.checkers() == 0
+            && get_capture(mv) == PieceType::None
+            && get_move_type(mv) == MoveType::Normal
+            && !is_demise(mv)
+    }
+
+    // Search the first candidate with the full window. Later candidates only
+    // need to beat alpha before we spend time finding their exact score.
+    fn search_move(
+        self,
+        position: &mut Position,
+        context: &mut SearchContext,
+        window: Window,
+        mv: Move,
+        index: usize,
+        line: &mut Line,
+    ) -> Option<Value> {
+        let Window { alpha, beta } = window;
+        let child = Node {
+            depth: self.depth - 1,
+            ply: self.ply + 1,
+            pv: self.pv.strip_prefix(&[mv]).unwrap_or_default(),
+        };
+        // Keep the full depth at PV nodes, including PVS re-searches.
+        let candidate = beta == alpha + 1 && self.can_reduce(position, mv, index);
+        position.do_move(mv, None);
+        let reduce = candidate && position.checkers() == 0;
+        let mut probe = |upper: Value, node: Node<'_>| {
+            search_node(position, -upper, -alpha, node, context, line).map(|v| -v)
+        };
+        let score = if index == 0 {
+            probe(beta, child)
+        } else {
+            let mut scout = child;
+            if reduce {
+                scout.depth -= 1;
+            }
+            let score = probe(alpha + 1, scout);
+            // Verify a reduced fail-high even when it appears to cut off.
+            // For LMR the original window is itself a zero window.
+            if score.is_some_and(|v| v > alpha && (reduce || v < beta)) {
+                probe(beta, child)
+            } else {
+                score
+            }
+        };
+        // Always unwind the move, including timeouts during a re-search.
+        position.undo_move(mv);
+        score
+    }
+}
+
+type RootLines = Vec<(Move, Value, Line)>;
+
+fn search_iteration(
+    moves: &MoveList,
+    position: &mut Position,
+    context: &mut SearchContext,
+    node: Node<'_>,
+    previous: Value,
+) -> Option<(RootLines, usize)> {
+    let mut margin: Value = 80;
+    let mut window = if node.depth < 4 {
+        Window::FULL
+    } else {
+        Window {
+            alpha: previous.saturating_sub(margin).max(-VALUE_INF),
+            beta: previous.saturating_add(margin).min(VALUE_INF),
+        }
+    };
+    loop {
+        let lines = search_root(moves, position, context, node, window)?;
+        // Keep the first move on ties. A later score may be an upper bound.
+        let (index, best) = lines
+            .iter()
+            .enumerate()
+            .rev()
+            .max_by_key(|(_, entry)| entry.1)?;
+        if best.1 <= window.alpha && window.alpha > -VALUE_INF {
+            window.alpha = best.1.saturating_sub(margin).max(-VALUE_INF);
+        } else if best.1 >= window.beta && window.beta < VALUE_INF {
+            window.beta = best.1.saturating_add(margin).min(VALUE_INF);
+        } else {
+            return Some((lines, index));
+        }
+        // An out-of-window score is only a bound. Widen the failed side
+        // and retry this depth before publishing any result.
+        margin = margin.saturating_mul(2);
+    }
+}
+
 fn search_root(
     moves: &MoveList,
     position: &mut Position,
     context: &mut SearchContext,
-    pv: &[Move],
-) -> Option<Vec<(Move, Value, Line)>> {
+    node: Node<'_>,
+    mut window: Window,
+) -> Option<RootLines> {
     let mut vec = Vec::with_capacity(moves.size);
-    let mut alpha = -VALUE_INF;
     for i in 0..moves.size {
         if context.timer.expired() {
             return None;
         }
         let mut line = Line::new();
         let mv = moves.at(i).mv;
-        position.do_move(mv, None);
-        let child = search_node(
-            position,
-            -VALUE_INF,
-            -alpha,
-            context.root_depth - 1,
-            context,
-            &mut line,
-            pv.strip_prefix(&[mv]).unwrap_or_default(),
-        );
-        position.undo_move(mv);
-        let ev = -child?;
+        let ev = node.search_move(position, context, window, mv, i, &mut line)?;
         vec.push((mv, ev, line));
-        if ev > alpha {
-            alpha = ev;
+        window.alpha = window.alpha.max(ev);
+        if window.alpha >= window.beta {
+            break;
         }
     }
 
@@ -165,23 +297,22 @@ fn search_node(
     position: &mut Position,
     alpha: Value,
     beta: Value,
-    depth: usize,
+    node: Node<'_>,
     context: &mut SearchContext,
     pline: &mut Line,
-    pv: &[Move],
 ) -> Option<Value> {
+    let Node { depth, ply, pv } = node;
     pline.size = 0;
     // Count the horizon node only once, in qsearch.
     if depth == 0 {
-        return qsearch(position, alpha, beta, 0, &mut context.timer);
+        return qsearch(position, alpha, beta, 0, ply, &mut context.timer);
     }
-    context.timer.visit_node()?;
+    context.timer.visit_node(ply)?;
     let key = position.zobrist_key();
     let hit = context.table.probe(key);
     if let Some(value) = hit.and_then(|entry| entry.cutoff(depth, alpha, beta)) {
         return Some(value);
     }
-    let ply = context.root_depth - depth;
     let original_alpha = alpha;
 
     let mut line = Line::new();
@@ -192,23 +323,21 @@ fn search_node(
     let mut picker =
         MovePicker::for_search(position, pv.first().copied(), hit.map(|entry| entry.mv));
     let mut best_move = None;
+    let mut index = 0;
     while let Some(mv) = picker.next_ordered(position, Some((&context.ordering, ply))) {
         if !position.is_legal(mv) {
             continue;
         }
 
-        position.do_move(mv, None);
-        let child = search_node(
+        let ev = node.search_move(
             position,
-            -beta,
-            -alpha,
-            depth - 1,
             context,
+            Window { alpha, beta },
+            mv,
+            index,
             &mut line,
-            pv.strip_prefix(&[mv]).unwrap_or_default(),
-        );
-        position.undo_move(mv);
-        let ev = -child?;
+        )?;
+        index += 1;
 
         if ev > bestvalue {
             bestvalue = ev;
@@ -247,9 +376,10 @@ fn qsearch(
     alpha: Value,
     beta: Value,
     ply: usize,
+    base: usize,
     keeper: &mut TimeKeeper,
 ) -> Option<Value> {
-    keeper.visit_node()?;
+    keeper.visit_node(base + ply)?;
     if ply >= MAX_PLY {
         return Some(0);
     }
@@ -270,7 +400,7 @@ fn qsearch(
             continue;
         }
         position.do_move(mv, None);
-        let child = qsearch(position, -beta, -alpha, ply + 1, keeper);
+        let child = qsearch(position, -beta, -alpha, ply + 1, base, keeper);
         position.undo_move(mv);
         best = best.max(-child?);
         alpha = alpha.max(best);
@@ -287,13 +417,162 @@ fn qsearch(
 mod tests {
     use super::*;
 
+    const START: &str = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0";
+
+    #[test]
+    fn pvs_matches_exhaustive_two_ply_search() {
+        let mut position: Position = START.parse().unwrap();
+        let mut moves = MoveList::new();
+        moves.generate(&position, GenType::Legal);
+        let mut timer = TimeKeeper::new(Duration::MAX);
+        let mut expected = None;
+        let mut best = -VALUE_INF;
+        for candidate in moves.slice(0) {
+            position.do_move(candidate.mv, None);
+            let mut replies = MoveList::new();
+            replies.generate(&position, GenType::Legal);
+            let mut worst = VALUE_INF;
+            for reply in replies.slice(0) {
+                position.do_move(reply.mv, None);
+                let score =
+                    qsearch(&mut position, -VALUE_INF, VALUE_INF, 0, 2, &mut timer).unwrap();
+                position.undo_move(reply.mv);
+                worst = worst.min(score);
+            }
+            position.undo_move(candidate.mv);
+            if worst > best {
+                best = worst;
+                expected = Some(candidate.mv);
+            }
+        }
+        let mut context = SearchContext::new(Duration::MAX);
+        let node = Node {
+            depth: 2,
+            ply: 0,
+            pv: &[],
+        };
+        let (lines, index) =
+            search_iteration(&moves, &mut position, &mut context, node, 0).unwrap();
+        assert_eq!((lines[index].0, lines[index].1), (expected.unwrap(), best));
+        assert_eq!(lines[index].2.size, 1);
+        assert!(context.timer.nodes < timer.nodes);
+    }
+
+    #[test]
+    fn failed_aspiration_windows_recover_the_full_root_result() {
+        let mut position: Position = "7k/8/8/8/8/8/8/K7 b - 0 0".parse().unwrap();
+        let mut moves = MoveList::new();
+        moves.generate(&position, GenType::Legal);
+        let node = Node {
+            depth: 4,
+            ply: 0,
+            pv: &[],
+        };
+        let expected = search_root(
+            &moves,
+            &mut position,
+            &mut SearchContext::new(Duration::MAX),
+            node,
+            Window::FULL,
+        )
+        .unwrap();
+        let best = expected.iter().rev().max_by_key(|e| e.1).unwrap();
+        for previous in [-VALUE_WIN, VALUE_WIN] {
+            let mut context = SearchContext::new(Duration::MAX);
+            let (lines, index) =
+                search_iteration(&moves, &mut position, &mut context, node, previous).unwrap();
+            assert_eq!(lines.len(), moves.size);
+            assert_eq!((lines[index].0, lines[index].1), (best.0, best.1));
+            assert_eq!(lines[index].2.size, node.depth - 1);
+            assert!(context.timer.seldepth >= node.depth);
+        }
+    }
+
+    #[test]
+    fn only_late_ordinary_quiet_moves_can_be_reduced() {
+        let position: Position = "3k4/8/8/8/8/8/R7/B2PK3 b R2A 0 0".parse().unwrap();
+        let node = Node {
+            depth: 3,
+            ply: 1,
+            pv: &[],
+        };
+        let quiet = position.read_move("E1E2".into()).unwrap();
+        assert!(node.can_reduce(&position, quiet, 3));
+        assert!(!node.can_reduce(&position, quiet, 2));
+        assert!(!Node { ply: 0, ..node }.can_reduce(&position, quiet, 3));
+        assert!(!Node { depth: 2, ..node }.can_reduce(&position, quiet, 3));
+        for action in ["A1B1S", "F3C", "A2A1", "A1R", "E1E2D"] {
+            let mv = position.read_move(action.into()).unwrap();
+            assert!(!node.can_reduce(&position, mv, 3), "{action}");
+        }
+        let checked: Position = "3kb3/8/8/8/8/8/8/B2PK3 b - 0 0".parse().unwrap();
+        assert!(!node.can_reduce(&checked, checked.read_move("E1F1".into()).unwrap(), 3));
+    }
+
+    #[test]
+    fn only_a_reduced_fail_low_can_skip_the_full_depth_search() {
+        let mut position: Position = START.parse().unwrap();
+        let mv = position.read_move("A2A3".into()).unwrap();
+        let node = Node {
+            depth: 3,
+            ply: 1,
+            pv: &[],
+        };
+        for (alpha, beta, expected_depth) in [
+            (VALUE_WIN - 1, VALUE_WIN, 1),
+            (-VALUE_WIN, -VALUE_WIN + 1, 2),
+            (VALUE_WIN - 2, VALUE_WIN, 2),
+        ] {
+            let mut context = SearchContext::new(Duration::MAX);
+            let score = node
+                .search_move(
+                    &mut position,
+                    &mut context,
+                    Window { alpha, beta },
+                    mv,
+                    3,
+                    &mut Line::new(),
+                )
+                .unwrap();
+            position.do_move(mv, None);
+            let entry = context.table.probe(position.zobrist_key()).unwrap();
+            position.undo_move(mv);
+            assert_eq!(entry.cutoff(expected_depth, -beta, -alpha), Some(-score));
+        }
+    }
+
+    #[test]
+    fn timeout_during_pvs_research_restores_position() {
+        let mut position: Position = START.parse().unwrap();
+        let original = position.clone();
+        let mv = position.read_move("A2A3".into()).unwrap();
+        let mut context = SearchContext::new(Duration::ZERO);
+        context.timer.nodes = 254;
+        let node = Node {
+            depth: 1,
+            ply: 0,
+            pv: &[],
+        };
+        let score = node.search_move(
+            &mut position,
+            &mut context,
+            Window::FULL,
+            mv,
+            1,
+            &mut Line::new(),
+        );
+        assert_eq!(score, None);
+        assert_eq!(context.timer.nodes, 256);
+        assert!(position == original);
+    }
+
     #[test]
     fn quiescence_can_decline_a_losing_capture() {
         let mut position: Position = "8/8/8/8/3k4/2l5/8/1N5K b - 0 0".parse().unwrap();
         let expected = eval(&position);
         let mut keeper = TimeKeeper::new(Duration::MAX);
         assert_eq!(
-            qsearch(&mut position, -VALUE_INF, VALUE_INF, 0, &mut keeper),
+            qsearch(&mut position, -VALUE_INF, VALUE_INF, 0, 0, &mut keeper),
             Some(expected)
         );
         assert!(keeper.nodes > 1);
@@ -305,7 +584,7 @@ mod tests {
         assert_ne!(position.checkers(), 0);
         let beta = eval(&position);
         let mut keeper = TimeKeeper::new(Duration::MAX);
-        qsearch(&mut position, -VALUE_INF, beta, 0, &mut keeper).unwrap();
+        qsearch(&mut position, -VALUE_INF, beta, 0, 0, &mut keeper).unwrap();
         assert!(keeper.nodes > 1);
     }
 
@@ -314,28 +593,29 @@ mod tests {
         let mut keeper = TimeKeeper::new(Duration::ZERO);
         for _ in 0..2 {
             for _ in 1..256 {
-                assert_eq!(keeper.visit_node(), Some(()));
+                assert_eq!(keeper.visit_node(1), Some(()));
             }
-            assert_eq!(keeper.visit_node(), None);
+            assert_eq!(keeper.visit_node(1), None);
         }
     }
 
     #[test]
     fn table_hit_cuts_off_without_truncating_an_in_window_pv() {
-        let mut position: Position = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0"
-            .parse()
-            .unwrap();
+        let mut position: Position = START.parse().unwrap();
         let mut context = SearchContext::new(Duration::MAX);
-        context.root_depth = 3;
+        let node = Node {
+            depth: 2,
+            ply: 1,
+            pv: &[],
+        };
         let mut line = Line::new();
         let value = search_node(
             &mut position,
             -VALUE_INF,
             VALUE_INF,
-            2,
+            node,
             &mut context,
             &mut line,
-            &[],
         )
         .unwrap();
         let expected = line.as_slice().to_vec();
@@ -346,10 +626,9 @@ mod tests {
                 &mut position,
                 value - 1,
                 value,
-                2,
+                node,
                 &mut context,
                 &mut line,
-                &[]
             ),
             Some(value)
         );
@@ -360,10 +639,9 @@ mod tests {
                 &mut position,
                 -VALUE_INF,
                 VALUE_INF,
-                2,
+                node,
                 &mut context,
                 &mut line,
-                &[]
             ),
             Some(value)
         );
@@ -372,21 +650,22 @@ mod tests {
 
     #[test]
     fn timeout_in_qsearch_restores_position() {
-        let mut position: Position = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0"
-            .parse()
-            .unwrap();
+        let mut position: Position = START.parse().unwrap();
         let original = position.clone();
         let mut context = SearchContext::new(Duration::ZERO);
-        context.root_depth = 2;
+        let node = Node {
+            depth: 1,
+            ply: 1,
+            pv: &[],
+        };
         context.timer.nodes = 254;
         let result = search_node(
             &mut position,
             -VALUE_INF,
             VALUE_INF,
-            1,
+            node,
             &mut context,
             &mut Line::new(),
-            &[],
         );
         assert_eq!(result, None);
         assert_eq!(context.timer.nodes, 256);
