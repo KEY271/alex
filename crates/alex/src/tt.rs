@@ -1,4 +1,4 @@
-//! A search-local, direct-mapped transposition table.
+//! Search-local, direct-mapped tables for bounds and static evaluations.
 
 use crate::types::{Move, Value};
 
@@ -55,9 +55,13 @@ impl Entry {
         alpha: Value,
         beta: Value,
     ) -> Option<Value> {
-        // Different horizons can have different minimax values, especially
-        // when a reversible sequence reaches the same board again.
-        if self.history_key != history_key || self.depth as usize != depth {
+        // Scout probes can use deeper bounds. Preserve the requested horizon
+        // for wide-window searches, which also construct the principal line.
+        let stored = self.depth as usize;
+        if self.history_key != history_key
+            || stored < depth
+            || (stored > depth && beta != alpha + 1)
+        {
             return None;
         }
         // An in-window exact hit still needs its continuation for the PV.
@@ -68,6 +72,37 @@ impl Entry {
         } else {
             None
         }
+    }
+}
+
+/// Static scores depend on the position and evaluator alone. Keep these
+/// entries separate so quiescence probes cannot evict deep search bounds.
+#[derive(Default)]
+pub(crate) struct EvalTable {
+    entries: Vec<Option<(u64, Value)>>,
+}
+
+impl EvalTable {
+    pub(crate) fn get_or_evaluate(
+        &mut self,
+        key: u64,
+        slots: usize,
+        evaluate: impl FnOnce() -> Value,
+    ) -> Value {
+        if self.entries.is_empty() {
+            debug_assert!(slots.is_power_of_two());
+            self.entries.resize(slots, None);
+        }
+        let index = key as usize & (self.entries.len() - 1);
+        let slot = &mut self.entries[index];
+        if let Some((stored, value)) = *slot {
+            if stored == key {
+                return value;
+            }
+        }
+        let value = evaluate();
+        *slot = Some((key, value));
+        value
     }
 }
 
@@ -119,6 +154,27 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_evaluations_check_the_full_position_key() {
+        let mut cache = EvalTable::default();
+        assert_eq!(cache.get_or_evaluate(0, 2, || 15), 15);
+        assert_eq!(cache.get_or_evaluate(0, 2, || panic!()), 15);
+        assert_eq!(cache.get_or_evaluate(2, 2, || -4), -4);
+        assert_eq!(cache.get_or_evaluate(0, 2, || 15), 15);
+    }
+
+    #[test]
+    fn deeper_bounds_only_cut_matching_history_scout_probes() {
+        let lower = Entry::new(7, 9, 4, 1, 20, 10, 20);
+        let upper = Entry::new(7, 9, 4, 1, 10, 10, 20);
+        assert_eq!(lower.cutoff(9, 2, 19, 20), Some(20));
+        assert_eq!(upper.cutoff(9, 2, 10, 11), Some(10));
+        assert_eq!(upper.cutoff(9, 2, 8, 9), None);
+        assert_eq!(lower.cutoff(8, 2, 19, 20), None);
+        assert_eq!(lower.cutoff(9, 2, 18, 20), None);
+        assert_eq!(lower.cutoff(9, 5, 19, 20), None);
+    }
 
     #[test]
     fn only_matching_depth_and_proven_bounds_cut_off() {

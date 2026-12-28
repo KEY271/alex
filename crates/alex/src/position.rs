@@ -170,7 +170,7 @@ impl Position {
     }
 
     /// Move ordering uses position identity alone. Score bounds also depend
-    /// on the ordered sequence of positions that led here.
+    /// on the sequence of positions since the last irreversible transfer.
     pub(crate) fn table_keys(&self) -> (u64, u64) {
         let state = self.states.last().unwrap();
         (state.key, state.history_key)
@@ -346,8 +346,7 @@ impl Position {
         if is_demise(m) {
             self.demise[self.side as usize] += 1;
             if m == MOVE_DEMISE {
-                self.states
-                    .push(StateInfo::new(self, self.calculate_checkers()));
+                self.push_state(self.calculate_checkers(), true);
                 return;
             }
         }
@@ -412,12 +411,20 @@ impl Position {
 
         self.side = !self.side;
 
-        if let Some(checkers) = checkers {
-            self.states.push(StateInfo::new(self, checkers));
-        } else {
-            self.states
-                .push(StateInfo::new(self, self.calculate_checkers()));
+        self.push_state(
+            checkers.unwrap_or_else(|| self.calculate_checkers()),
+            is_demise(m),
+        );
+    }
+
+    fn push_state(&mut self, checkers: Bitboard, transfer: bool) {
+        let mut state = StateInfo::new(self, checkers);
+        if transfer {
+            // Transfer counts only increase. Earlier positions are unreachable,
+            // but keep the initial marker distinguishing null-move histories.
+            state.history_key = self.states[0].history_key;
         }
+        self.states.push(state);
     }
 
     pub fn undo_move(&mut self, m: Move) {

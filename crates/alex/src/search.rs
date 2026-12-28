@@ -5,7 +5,7 @@ use super::{
     movegen::{GenType, MoveList},
     movepick::{MoveOrdering, MovePicker},
     position::{Position, Repetition},
-    tt::{Entry, Table},
+    tt::{Entry, EvalTable, Table},
     types::{
         get_capture, get_move_type, is_demise, Move, MoveType, PieceType, Value, MAX_PLY,
         VALUE_INF, VALUE_WIN,
@@ -13,6 +13,7 @@ use super::{
 };
 
 struct TimeKeeper<'a> {
+    evaluations: EvalTable,
     evaluator: &'a Evaluator,
     accumulator: Option<Box<crate::nnue::Accumulator<'a>>>,
     limit: u64,
@@ -26,6 +27,7 @@ impl<'a> TimeKeeper<'a> {
     fn new(duration: Duration, evaluator: &'a Evaluator) -> Self {
         Self {
             evaluator,
+            evaluations: EvalTable::default(),
             accumulator: None,
             limit: u64::MAX,
             start: Instant::now(),
@@ -40,16 +42,22 @@ impl<'a> TimeKeeper<'a> {
     }
 
     fn evaluate(&mut self, position: &Position) -> Value {
-        match self.evaluator {
-            Evaluator::Classical(_) => self.evaluator.evaluate(position),
-            Evaluator::Neural(network) | Evaluator::Hybrid(network) => {
-                let score = self
-                    .accumulator
-                    .get_or_insert_with(|| Box::new(network.accumulator()))
-                    .evaluate(position);
-                self.evaluator.adjust(position, score)
-            }
-        }
+        let slots = if self.limit == u64::MAX {
+            1 << 17
+        } else {
+            1 << 12
+        };
+        self.evaluations
+            .get_or_evaluate(position.table_keys().0, slots, || match self.evaluator {
+                Evaluator::Classical(_) => self.evaluator.evaluate(position),
+                Evaluator::Neural(network) | Evaluator::Hybrid(network) => {
+                    let score = self
+                        .accumulator
+                        .get_or_insert_with(|| Box::new(network.accumulator()))
+                        .evaluate(position);
+                    self.evaluator.adjust(position, score)
+                }
+            })
     }
 
     fn visit_node(&mut self, ply: usize) -> Option<()> {
@@ -1242,6 +1250,27 @@ mod tests {
             }
             assert_eq!(keeper.visit_node(1), None);
         }
+    }
+
+    #[test]
+    fn transfer_discards_only_unreachable_table_history() {
+        let mut p: Position = "3kp3/8/8/8/8/8/8/3PK3 b - 0 0".parse().unwrap();
+        play(&mut p, &["E1F1", "D8C8"]);
+        let mut fresh: Position = p.to_string().parse().unwrap();
+        assert_ne!(p.table_keys(), fresh.table_keys());
+        for action in ["D", "F1F2D"] {
+            let mut a = p.clone();
+            let mut b = fresh.clone();
+            for position in [&mut a, &mut b] {
+                let mv = position.read_move(action.into()).unwrap();
+                assert!(position.playable_moves().contains(&mv));
+                position.do_move(mv, None);
+            }
+            assert_eq!(a.table_keys(), b.table_keys());
+        }
+        play(&mut fresh, &["F1F2"]);
+        play(&mut p, &["F1F2"]);
+        assert_ne!(p.table_keys(), fresh.table_keys());
     }
 
     #[test]
