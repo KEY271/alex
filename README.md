@@ -10,6 +10,7 @@ Macedonian shogi is a shogi variant created by Hitoshi Iwaaki for his historical
 - [MFEN and move notation](docs/mfen.md) explains how to read and write positions and moves, with examples of special moves.
 - [Architecture](docs/architecture.md) describes the GUI, server, and engine, how they handle moves and analysis, and how to check changes.
 - [Training and matches](docs/training.md) explains how to reproduce the self-play pilot and compare evaluation weights.
+- [NNUE experiments](docs/nnue.md) covers neural evaluation, dataset generation and the two training runs.
 
 ## License
 

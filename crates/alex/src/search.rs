@@ -14,6 +14,7 @@ use super::{
 
 struct TimeKeeper<'a> {
     evaluator: &'a Evaluator,
+    accumulator: Option<Box<crate::nnue::Accumulator<'a>>>,
     limit: u64,
     start: Instant,
     duration: Duration,
@@ -25,6 +26,7 @@ impl TimeKeeper<'_> {
     fn new(duration: Duration) -> Self {
         Self {
             evaluator: &DEFAULT,
+            accumulator: None,
             limit: u64::MAX,
             start: Instant::now(),
             duration,
@@ -35,6 +37,16 @@ impl TimeKeeper<'_> {
 
     fn expired(&self) -> bool {
         self.start.elapsed() >= self.duration
+    }
+
+    fn evaluate(&mut self, position: &Position) -> Value {
+        match self.evaluator {
+            Evaluator::Classical(_) => self.evaluator.evaluate(position),
+            Evaluator::Neural(network) => self
+                .accumulator
+                .get_or_insert_with(|| Box::new(network.accumulator()))
+                .evaluate(position),
+        }
     }
 
     fn visit_node(&mut self, ply: usize) -> Option<()> {
@@ -96,17 +108,64 @@ pub fn search_nodes(
     nodes: u64,
     evaluator: &Evaluator,
 ) -> Option<SearchInfo> {
-    run(position, || {
-        Some(SearchContext {
-            timer: TimeKeeper {
-                evaluator,
-                limit: nodes,
-                ..TimeKeeper::new(Duration::MAX)
-            },
-            ordering: MoveOrdering::new(),
-            table: Table::with_slots(1 << 13),
-        })
-    })
+    run(position, || Some(training_context(nodes, evaluator)))
+}
+
+fn training_context(nodes: u64, evaluator: &Evaluator) -> SearchContext<'_> {
+    SearchContext {
+        timer: TimeKeeper {
+            evaluator,
+            limit: nodes,
+            ..TimeKeeper::new(Duration::MAX)
+        },
+        ordering: MoveOrdering::new(),
+        table: Table::with_slots(1 << 13),
+    }
+}
+
+/// Return the top k moves at a common, completed depth. A fail-low below
+/// the current kth score is sufficient to discard a move, never to sample it.
+pub fn search_candidates(position: &mut Position, nodes: u64, k: usize) -> Vec<(Move, Value)> {
+    let mut moves = MoveList::new();
+    moves.generate(position, GenType::Legal);
+    let k = k.min(moves.size);
+    if k == 0 {
+        return Vec::new();
+    }
+    let mut context = training_context(nodes, &DEFAULT);
+    let mut completed = Vec::new();
+    for depth in 1..=MAX_MOVE {
+        let node = Node {
+            depth,
+            ply: 0,
+            pv: &[],
+        };
+        let mut best = Vec::with_capacity(k + 1);
+        let mut window = Window::FULL;
+        for m in moves.slice(0) {
+            // Index zero forces a full search within [kth best, +infinity].
+            let Some(score) =
+                node.search_move(position, &mut context, window, m.mv, 0, &mut Line::new())
+            else {
+                return completed;
+            };
+            if score > window.alpha {
+                best.push((m.mv, score));
+                best.sort_by_key(|&(_, v)| -v);
+                best.truncate(k);
+                if best.len() == k {
+                    window.alpha = best[k - 1].1;
+                }
+            }
+        }
+        for (index, &(mv, _)) in best.iter().enumerate() {
+            let rest = moves.slice_mut(index);
+            let pos = rest.iter().position(|m| m.mv == mv).unwrap();
+            rest[..=pos].rotate_right(1);
+        }
+        completed = best;
+    }
+    completed
 }
 
 fn run<'a>(
@@ -434,7 +493,7 @@ fn qsearch(
     let mut best = if position.checkers() != 0 {
         -VALUE_INF
     } else {
-        keeper.evaluator.evaluate(position)
+        keeper.evaluate(position)
     };
     if best >= beta {
         return Some(best);
@@ -465,6 +524,25 @@ mod tests {
     use crate::eval::eval;
 
     const START: &str = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0";
+    #[test]
+    fn candidates_match_the_top_four_full_window_scores() {
+        let mut p: Position = START.parse().unwrap();
+        let mut moves = MoveList::new();
+        moves.generate(&p, GenType::Legal);
+        let mut expected = Vec::new();
+        let mut timer = TimeKeeper::new(Duration::MAX);
+        for m in moves.slice(0) {
+            p.do_move(m.mv, None);
+            let value = -qsearch(&mut p, -VALUE_INF, VALUE_INF, 0, 1, &mut timer).unwrap();
+            p.undo_move(m.mv);
+            expected.push((m.mv, value));
+        }
+        expected.sort_by_key(|&(_, value)| -value);
+        assert_eq!(search_candidates(&mut p, timer.nodes, 4), expected[..4]);
+        assert_eq!(p.to_string(), START);
+        assert!(search_candidates(&mut p, 1, 4).is_empty());
+        assert_eq!(p.to_string(), START);
+    }
 
     #[test]
     fn node_budget_restores_position_and_uses_selected_evaluator() {

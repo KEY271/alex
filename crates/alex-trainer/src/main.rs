@@ -1,11 +1,17 @@
+mod dataset;
+
 use alex::{
     eval::{Evaluator, DEFAULT},
     movegen::{GenType, MoveList},
+    nnue::Network,
     position::Position,
-    search::search_nodes,
-    types::{move_to_mfen, Side},
+    search::{search_candidates, search_nodes},
+    types::{move_to_mfen, Move, Side, Value as Score},
 };
-use rand::{Rng, SeedableRng};
+use rand::{
+    distributions::{Distribution, WeightedIndex},
+    Rng, SeedableRng,
+};
 use rand_xoshiro::Xoshiro256StarStar;
 use serde_json::{json, Value};
 use std::{collections::HashMap, env, error::Error, fs, thread};
@@ -63,12 +69,28 @@ fn legal(p: &Position) -> MoveList {
     list
 }
 
-fn play(seed: u64, nodes: u64, black: &Evaluator, white: &Evaluator) -> Value {
+fn sample(candidates: &[(Move, Score)], rng: &mut Xoshiro256StarStar) -> Option<Move> {
+    let best = candidates.first()?.1;
+    let weights = candidates.iter().map(|&(_, v)| {
+        let gap = i32::from(best) - i32::from(v);
+        if gap <= 200 {
+            (-f64::from(gap) / 100.).exp()
+        } else {
+            0.
+        }
+    });
+    let i = WeightedIndex::new(weights).unwrap().sample(rng);
+    Some(candidates[i].0)
+}
+
+fn play(seed: u64, nodes: u64, black: &Evaluator, white: &Evaluator, diversify: bool) -> Value {
     let mut p: Position = START.parse().unwrap();
     let mut rng = Xoshiro256StarStar::seed_from_u64(seed);
     let mut history = HashMap::new();
     let mut moves = Vec::new();
     let mut fallbacks = 0;
+    let mut sampled = Vec::new();
+    let opening = if diversify { 4 } else { OPENING };
     let (score, reason) = loop {
         let list = legal(&p);
         if list.size == 0 {
@@ -83,11 +105,20 @@ fn play(seed: u64, nodes: u64, black: &Evaluator, white: &Evaluator) -> Value {
             break (0.5, "limit");
         }
         let model = if p.side == Side::Black { black } else { white };
-        let mv = if moves.len() < OPENING {
-            list.at(rng.gen_range(0..list.size)).mv
-        } else if let Some(info) = search_nodes(&mut p, nodes, model) {
-            info.mv
+        let ply = moves.len();
+        let selected = if ply < opening {
+            Some(list.at(rng.gen_range(0..list.size)).mv)
+        } else if diversify && (ply < 16 || (ply < 40 && rng.gen_bool(0.1))) {
+            let top = search_candidates(&mut p, nodes, if ply < 16 { 4 } else { 3 });
+            let mv = sample(&top, &mut rng);
+            if mv.is_some() {
+                sampled.push(ply);
+            }
+            mv
         } else {
+            search_nodes(&mut p, nodes, model).map(|info| info.mv)
+        };
+        let mv = selected.unwrap_or_else(|| {
             // No completed iteration. Use a deterministic one-ply static search.
             fallbacks += 1;
             list.slice(0)
@@ -100,15 +131,56 @@ fn play(seed: u64, nodes: u64, black: &Evaluator, white: &Evaluator) -> Value {
                 })
                 .unwrap()
                 .mv
-        };
+        });
         moves.push(move_to_mfen(mv, p.side));
         p.do_move(mv, None);
     };
-    json!({"seed":seed,"nodes":nodes,"opening":OPENING,"moves":moves,"black_score":score,"reason":reason,"fallbacks":fallbacks})
+    let mut game = json!({"seed":seed,"nodes":nodes,"opening":opening,"moves":moves,"black_score":score,"reason":reason,"fallbacks":fallbacks});
+    if diversify {
+        game["sampled"] = json!(sampled);
+    }
+    game
+}
+
+fn model(path: &str) -> Result<Evaluator, Box<dyn Error>> {
+    let data = fs::read(path)?;
+    if data.starts_with(b"ALXNNUE1") {
+        Ok(Evaluator::Neural(Box::new(Network::load(&data)?)))
+    } else {
+        Ok(Evaluator::new(serde_json::from_slice(&data)?))
+    }
+}
+
+fn check(path: &str, reference: &str) -> Result<(), Box<dyn Error>> {
+    let net = Network::load(&fs::read(path)?)?;
+    let mut accumulator = net.accumulator();
+    let mut max_error = 0f32;
+    let mut count = 0;
+    for row in fs::read_to_string(reference)?.lines() {
+        let (us, them, score): (Vec<usize>, Vec<usize>, f32) = serde_json::from_str(row)?;
+        let diff = (accumulator.predict(&us, &them)? - score).abs();
+        if !diff.is_finite() || diff > 0.05 {
+            return Err(format!("NNUE mismatch at row {count}: {diff}").into());
+        }
+        max_error = max_error.max(diff);
+        count += 1;
+    }
+    if count == 0 {
+        return Err("Empty reference".into());
+    }
+    println!("Verified {count} predictions, maximum absolute error {max_error}");
+    Ok(())
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
+    if args.len() == 3 && args[0] == "check" {
+        return check(&args[1], &args[2]);
+    }
+    if args.len() == 4 && args[0] == "label" {
+        return dataset::generate(&args[1], args[2].parse()?, args[3].parse()?)
+            .map_err(|e| e.to_string().into());
+    }
     if args.first().is_some_and(|a| a == "extract") {
         return match args.len() {
             2 => extract(&args[1], &DEFAULT),
@@ -119,12 +191,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             _ => Err("alex-trainer extract GAMES.jsonl [WEIGHTS.json]".into()),
         };
     }
-    let usage="alex-trainer selfplay GAMES NODES SEED THREADS | arena PAIRS NODES SEED THREADS WEIGHTS.json";
+    let usage = concat!(
+        "alex-trainer selfplay|generate GAMES NODES SEED THREADS | ",
+        "arena PAIRS NODES SEED THREADS MODEL [OPPONENT] | ",
+        "label GAMES.jsonl NODES THREADS | check NETWORK REFERENCES.jsonl | ",
+        "extract GAMES.jsonl [WEIGHTS.json]"
+    );
     let candidate = match args.first().map(String::as_str) {
-        Some("arena") if args.len() == 6 => Some(Evaluator::new(serde_json::from_str(
-            &fs::read_to_string(&args[5])?,
-        )?)),
-        Some("selfplay") if args.len() == 5 => None,
+        Some("arena") if matches!(args.len(), 6 | 7) => Some(model(&args[5])?),
+        Some("selfplay" | "generate") if args.len() == 5 => None,
         _ => return Err(usage.into()),
     };
     let games = args[1].parse::<usize>()?;
@@ -135,6 +210,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err(usage.into());
     }
     let candidate = candidate.as_ref();
+    let opponent = args.get(6).map(|path| model(path)).transpose()?;
+    let opponent = opponent.as_ref().unwrap_or_else(|| &DEFAULT);
+    let diversify = args[0] == "generate";
     thread::scope(|scope| {
         for t in 0..threads {
             thread::Builder::new()
@@ -144,14 +222,14 @@ fn main() -> Result<(), Box<dyn Error>> {
                         let seed = seed + id as u64;
                         if let Some(model) = candidate {
                             for (color, black, white) in
-                                [("b", model, &*DEFAULT), ("w", &*DEFAULT, model)]
+                                [("b", model, opponent), ("w", opponent, model)]
                             {
-                                let mut game = play(seed, nodes, black, white);
+                                let mut game = play(seed, nodes, black, white, false);
                                 game["candidate"] = json!(color);
                                 println!("{game}");
                             }
                         } else {
-                            println!("{}", play(seed, nodes, &DEFAULT, &DEFAULT));
+                            println!("{}", play(seed, nodes, &DEFAULT, &DEFAULT, diversify));
                         }
                     }
                 })
@@ -166,9 +244,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sampling_respects_the_score_cutoff_and_handles_empty_iterations() {
+        let mut rng = Xoshiro256StarStar::seed_from_u64(123);
+        assert_eq!(sample(&[], &mut rng), None);
+        for _ in 0..100 {
+            assert_eq!(sample(&[(1, 100), (2, -101)], &mut rng), Some(1));
+        }
+    }
+
+    #[test]
     fn recorded_game_replays_and_is_repeatable() {
-        let game = play(1003, 2000, &DEFAULT, &DEFAULT);
-        assert_eq!(game, play(1003, 2000, &DEFAULT, &DEFAULT));
+        let game = play(1003, 2000, &DEFAULT, &DEFAULT, false);
+        assert_eq!(game, play(1003, 2000, &DEFAULT, &DEFAULT, false));
         let mut p: Position = START.parse().unwrap();
         for text in game["moves"].as_array().unwrap() {
             let mv = p.read_move(text.as_str().unwrap().to_owned()).unwrap();

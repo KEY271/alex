@@ -20,18 +20,30 @@ pub const DEFAULT_WEIGHTS: Weights = [
     100, 200, 800, 600, 400, 400, 400, 400, 800, 1200, 70, 100, 1800, 30, 30, 30, 30, 200, 200,
 ];
 
-pub struct Evaluator {
+pub struct Classical {
     weights: Weights,
     table: Vec<Value>,
+}
+
+pub enum Evaluator {
+    Classical(Classical),
+    Neural(Box<crate::nnue::Network>),
 }
 
 pub static DEFAULT: LazyLock<Evaluator> = LazyLock::new(|| Evaluator::new(DEFAULT_WEIGHTS));
 
 impl Evaluator {
     pub fn new(weights: Weights) -> Self {
-        Self {
+        Self::Classical(Classical {
             table: init_kkpee(&weights),
             weights,
+        })
+    }
+
+    pub fn evaluate(&self, position: &Position) -> Value {
+        match self {
+            Self::Classical(model) => model.evaluate(position),
+            Self::Neural(model) => model.evaluate(position),
         }
     }
 }
@@ -118,8 +130,8 @@ pub fn eval(position: &Position) -> Value {
     DEFAULT.evaluate(position)
 }
 
-impl Evaluator {
-    pub fn evaluate(&self, position: &Position) -> Value {
+impl Classical {
+    fn evaluate(&self, position: &Position) -> Value {
         let w = &self.weights;
         let mut value: i32 = 0;
         let black_pieces = position.piece_count[Side::Black as usize];
