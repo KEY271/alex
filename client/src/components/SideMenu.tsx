@@ -85,7 +85,7 @@ function Record({ game, seek }: Pick<Props, "game" | "seek">) {
 }
 
 export default function SideMenu({ game, seek, busy, analyzing, playing, reset, analyze }: Props) {
-    const canSearch = !busy && game.legal.some((m) => m !== "D");
+    const canSearch = game.legal.some((m) => m !== "D");
     const button =
         "h-12 w-24 border border-black bg-gray-200 p-2 enabled:hover:bg-[lightsalmon] disabled:text-gray-400";
     return (
@@ -100,9 +100,9 @@ export default function SideMenu({ game, seek, busy, analyzing, playing, reset, 
                             ? "h-12 w-24 border border-red-800 bg-red-700 p-2 text-white hover:bg-red-800"
                             : button
                     }
-                    disabled={!analyzing && !canSearch}
+                    disabled={busy || (!analyzing && !canSearch)}
                     onClick={analyze}>
-                    {analyzing ? "検討中止" : "検討"}
+                    {analyzing ? "検討終了" : "検討"}
                 </button>
                 {game.repetition ? (
                     <span className="w-24" role="status">

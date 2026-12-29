@@ -105,7 +105,7 @@ export default function SettingsDialog({ initial, onStart, onCancel }: Props) {
                         <p className="text-sm text-slate-600">
                             {match
                                 ? "Alex の思考中に「今すぐ指す」でその時点の最善手を指せます。"
-                                : "「検討中止」でいつでも止められます。最後に完了した深さの結果が残ります。"}
+                                : "時間の上限は局面ごとに適用されます。「検討終了」を押すまで、手を指すたびに次の局面を検討します。"}
                         </p>
                     </fieldset>
                 )}

@@ -49,7 +49,9 @@ function App() {
     const { black, white } = matchSettings;
     const search = useRef<ActiveSearch | null>(null);
     const searching = elapsed !== null;
-    const analyzing = searching && !playing;
+    const [analyzing, setAnalyzing] = useState(false);
+    const analysisTask = useRef<Promise<void> | null>(null);
+    const analyzedRevision = useRef<number | null>(null);
     const limit = playing ? matchSettings.time : analysisSettings.time;
     const recordFile = useRef<HTMLInputElement>(null);
     const mfen = game?.mfen;
@@ -57,6 +59,24 @@ function App() {
     const side = position?.side ?? Side.None;
     const player = side === Side.Black ? black : white;
     const automatic = playing && player === "Alex";
+
+    const handleError = useCallback(
+        async (e: unknown) => {
+            setAnalyzing(false);
+            setPlaying(false);
+            if (e instanceof DOMException && e.name === "AbortError") return;
+            setError(e instanceof Error && !(e instanceof TypeError) ? e.message : "サーバーに接続できません。");
+            if (e instanceof Conflict) {
+                setResult(null);
+                try {
+                    dispatch(received(await request<Game>("game")));
+                } catch {
+                    setError("局面の再取得に失敗しました。");
+                }
+            }
+        },
+        [dispatch]
+    );
 
     const run = useCallback(
         async (task: () => Promise<void>) => {
@@ -67,23 +87,13 @@ function App() {
             try {
                 await task();
             } catch (e) {
-                setPlaying(false);
-                if (e instanceof DOMException && e.name === "AbortError") return;
-                setError(e instanceof Error && !(e instanceof TypeError) ? e.message : "サーバーに接続できません。");
-                if (e instanceof Conflict) {
-                    setResult(null);
-                    try {
-                        dispatch(received(await request<Game>("game")));
-                    } catch {
-                        setError("局面の再取得に失敗しました。");
-                    }
-                }
+                await handleError(e);
             } finally {
                 locked.current = false;
                 setBusy(false);
             }
         },
-        [dispatch]
+        [handleError]
     );
 
     const refresh = useCallback(
@@ -99,13 +109,42 @@ function App() {
         void refresh();
     }, [refresh]);
 
+    const stopSearch = useCallback(async () => {
+        const active = search.current;
+        if (!active || active.stopping) return;
+        // Until the first completed iteration there is no result to finalize.
+        if (!active.id) {
+            active.controller.abort();
+            return;
+        }
+        active.stopping = true;
+        try {
+            await request<boolean>("bestmove/stop", { id: active.id });
+        } catch {
+            if (search.current === active) {
+                active.controller.abort();
+                setError("探索の中止を確認できなかったため、通信を切断しました。");
+            }
+        }
+    }, []);
+
+    const finishAnalysis = useCallback(async () => {
+        const task = analysisTask.current;
+        if (!task) return;
+        // The foreground action now owns completion and error handling.
+        analysisTask.current = null;
+        await stopSearch();
+        await task;
+    }, [stopSearch]);
+
     const change = useCallback(
         async (endpoint: string, body: object, analysis: Result | null = null) => {
+            await finishAnalysis();
             const next = await request<Game>(endpoint, { ...body, revision: game?.revision });
             dispatch(received(next));
             setResult(analysis);
         },
-        [dispatch, game]
+        [dispatch, game, finishAnalysis]
     );
     const seek = useCallback(
         (n: number) => {
@@ -158,74 +197,80 @@ function App() {
     }, [game, seek, playing]);
     const turn = sideName(side);
     const analyze = useCallback(
-        (settings: AnalysisSettings | MatchSettings) =>
-            run(async () => {
-                if (!game) return;
-                const controller = new AbortController();
-                const active: ActiveSearch = { controller };
-                search.current = active;
-                const start = performance.now();
+        async (settings: AnalysisSettings | MatchSettings) => {
+            if (!game) return;
+            const controller = new AbortController();
+            const active: ActiveSearch = { controller };
+            search.current = active;
+            const start = performance.now();
+            setError("");
+            setResult(null);
+            setElapsed(0);
+            const timer = window.setInterval(() => setElapsed((performance.now() - start) / 1000), 100);
+            let data: Analysis;
+            try {
+                data = await streamSearch(
+                    {
+                        time: settings.time,
+                        revision: game.revision,
+                        multipv: settings.mode === "match" ? 1 : settings.multipv
+                    },
+                    controller.signal,
+                    (info, id) => {
+                        active.id = id;
+                        setResult({ ...info, at: game.current, side: turn });
+                    }
+                );
+            } catch (error) {
                 setResult(null);
-                setElapsed(0);
-                const timer = window.setInterval(() => setElapsed((performance.now() - start) / 1000), 100);
-                let data: Analysis;
-                try {
-                    data = await streamSearch(
-                        {
-                            time: settings.time,
-                            revision: game.revision,
-                            multipv: settings.mode === "match" ? 1 : settings.multipv
-                        },
-                        controller.signal,
-                        (info, id) => {
-                            active.id = id;
-                            setResult({ ...info, at: game.current, side: turn });
-                        }
-                    );
-                } catch (error) {
-                    setResult(null);
-                    throw error;
-                } finally {
-                    search.current = null;
-                    clearInterval(timer);
-                    setElapsed(null);
-                }
                 if (controller.signal.aborted) return;
-                if (data.mfen === "resign")
-                    throw new Error("最善手が得られませんでした。時間の上限を延ばしてください。");
-                const analysis = { ...data, at: game.current, side: turn };
-                dispatch(searched(side === Side.Black ? data.value : -data.value));
-                setResult(analysis);
-                if (settings.mode === "match") await commitMove(data.mfen, analysis);
-            }),
-        [run, game, turn, side, dispatch, commitMove]
+                throw error;
+            } finally {
+                search.current = null;
+                clearInterval(timer);
+                setElapsed(null);
+            }
+            if (controller.signal.aborted) return;
+            if (data.mfen === "resign") {
+                const message = "最善手が得られませんでした。時間の上限を延ばしてください。";
+                if (settings.mode === "match") throw new Error(message);
+                setError(message);
+                return;
+            }
+            const analysis = { ...data, at: game.current, side: turn };
+            dispatch(searched(side === Side.Black ? data.value : -data.value));
+            setResult(analysis);
+            if (settings.mode === "match") await commitMove(data.mfen, analysis);
+        },
+        [game, turn, side, dispatch, commitMove]
     );
 
-    const stopSearch = async () => {
-        const active = search.current;
-        if (!active || active.stopping) return;
-        // Until the first completed iteration there is no result to finalize.
-        if (!active.id) {
-            active.controller.abort();
+    // Saving a score changes the Redux snapshot, but only a new position
+    // or a new session should start another search.
+    useEffect(() => {
+        if (!analyzing) {
+            analyzedRevision.current = null;
             return;
         }
-        active.stopping = true;
-        try {
-            await request<boolean>("bestmove/stop", { id: active.id });
-        } catch {
-            if (search.current === active) {
-                active.controller.abort();
-                setError("探索の中止を確認できなかったため、通信を切断しました。");
-            }
-        }
-    };
+        if (busy || !game || analyzedRevision.current === game.revision || !game.legal.some((m) => m !== "D")) return;
+        analyzedRevision.current = game.revision;
+        const task = analyze(analysisSettings);
+        analysisTask.current = task;
+        void task
+            .catch((error) => {
+                if (analysisTask.current === task) return handleError(error);
+            })
+            .finally(() => {
+                if (analysisTask.current === task) analysisTask.current = null;
+            });
+    }, [analyzing, busy, game, analyze, analysisSettings, handleError]);
 
     useEffect(() => {
         if (!playing || busy || !game) return;
         if (!game.legal.length) setPlaying(false);
         else if (automatic) {
             if (game.legal.length === 1 && game.legal[0] === "D") void run(() => commitMove("D", null));
-            else void analyze(matchSettings);
+            else void run(() => analyze(matchSettings));
         }
     }, [playing, busy, game, automatic, run, commitMove, analyze, matchSettings]);
 
@@ -255,6 +300,7 @@ function App() {
                 await change("game", { record });
         });
 
+    const analysisStatus = searching ? "検討中" : "検討モード（探索停止中）";
     const outcome =
         game.repetition ?? (!game.legal.length ? (game.check ? "詰み" : "合法手なし") + "・" + turn + "の負け" : "");
     return (
@@ -267,7 +313,7 @@ function App() {
                         "rounded px-3 py-1.5 text-white disabled:bg-slate-400 " +
                         (playing ? "bg-red-700 enabled:hover:bg-red-800" : "bg-blue-800 enabled:hover:bg-blue-900")
                     }
-                    disabled={playing ? busy && !searching : busy || !!outcome}
+                    disabled={playing ? busy && !searching : busy || analyzing || !!outcome}
                     onClick={() => {
                         if (!playing) return setDialog(matchSettings);
                         search.current?.controller.abort();
@@ -287,7 +333,7 @@ function App() {
                     </button>
                 )}
                 <span role="status" className="tabular-nums">
-                    {outcome || (playing ? turn + "番（" + player + "）" : analyzing ? "検討中" : "検討モード")}
+                    {outcome || (playing ? turn + "番（" + player + "）" : analyzing ? analysisStatus : "自由操作")}
                     {searching &&
                         " ・ 経過 " +
                             elapsed.toFixed(1) +
@@ -334,7 +380,7 @@ function App() {
                             setPlaying(true);
                         } else {
                             setAnalysisSettings(settings);
-                            void analyze(settings);
+                            setAnalyzing(true);
                         }
                     }}
                 />
@@ -358,7 +404,13 @@ function App() {
                             busy={busy}
                             analyzing={analyzing}
                             reset={reset}
-                            analyze={analyzing ? stopSearch : () => setDialog(analysisSettings)}
+                            analyze={() => {
+                                if (!analyzing) return setDialog(analysisSettings);
+                                void run(async () => {
+                                    await finishAnalysis();
+                                    setAnalyzing(false);
+                                });
+                            }}
                         />
                     </div>
                     <div
@@ -384,7 +436,9 @@ function App() {
                                     !searching &&
                                     (playing
                                         ? turn + "の手を待っています。"
-                                        : "「検討」で現在の局面の評価値と読み筋を表示します。")}
+                                        : analyzing
+                                          ? outcome || "指し手を選んでください。"
+                                          : "「検討」で現在の局面の評価値と読み筋を表示します。")}
                                 {result && (
                                     <>
                                         <div>
