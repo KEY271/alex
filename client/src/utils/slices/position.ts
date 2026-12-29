@@ -7,8 +7,16 @@ const positionSlice = createSlice({
     initialState: null as Game | null,
     reducers: {
         received: (_, action: PayloadAction<Game>) => action.payload,
-        searched(state, action: PayloadAction<number>) {
-            if (state) state.evaluations[state.current].search_value = action.payload;
+        searched(
+            state,
+            action: PayloadAction<{ kind: "match" | "analysis" | "review"; value: number; comment?: string }>
+        ) {
+            if (!state) return;
+            const { kind, value } = action.payload;
+            const score = state.evaluations[state.current];
+            if (kind === "match") score.search_value = value;
+            else score.analysis_value = value;
+            if (kind === "review" && action.payload.comment) score.comment = action.payload.comment;
         }
     }
 });

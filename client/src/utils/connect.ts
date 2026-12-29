@@ -7,7 +7,12 @@ export type Game = {
     moves: string[];
     notation: Notation[];
     outcome: Outcome;
-    evaluations: { static_value: number; search_value: number | null }[];
+    evaluations: {
+        static_value: number;
+        search_value: number | null;
+        analysis_value: number | null;
+        comment: string | null;
+    }[];
     current: number;
     revision: number;
     legal: string[];
@@ -19,6 +24,7 @@ type SearchLine = { mfen: string; value: number; pv: string[] };
 export type Variation = SearchLine & { notation: Notation[]; outcome: Outcome; positions: string[] };
 
 export type Analysis = SearchLine & {
+    comment?: string;
     variations: Variation[];
     depth: number;
     seldepth: number;
@@ -56,7 +62,7 @@ type SearchEvent =
     | { type: "error"; data: { status: number; message: string } };
 
 export async function streamSearch(
-    body: { time: number | null; revision: number; multipv: number },
+    body: { score_kind: "match" | "analysis" | "review"; time: number | null; revision: number; multipv: number },
     signal: AbortSignal,
     onProgress: (info: Analysis, id: number) => void
 ): Promise<Analysis> {

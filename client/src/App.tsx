@@ -3,7 +3,7 @@ import { useDispatch } from "react-redux";
 import EvaluationGraph from "./components/EvaluationGraph";
 import Board from "./components/board";
 import ReplayDialog, { Replay } from "./components/ReplayDialog";
-import SettingsDialog, { AnalysisSettings, MatchSettings } from "./components/SettingsDialog";
+import SettingsDialog, { AnalysisSettings, MatchSettings, ReviewSettings, Settings } from "./components/SettingsDialog";
 import SideMenu from "./components/SideMenu";
 import { Allotment } from "allotment";
 import "allotment/dist/style.css";
@@ -32,7 +32,10 @@ function App() {
         black: "人",
         white: "Alex"
     });
-    const [dialog, setDialog] = useState<AnalysisSettings | MatchSettings | null>(null);
+    const [reviewSettings, setReviewSettings] = useState<ReviewSettings>({ mode: "review", time: 3, multipv: 1 });
+    const [reviewing, setReviewing] = useState(false);
+    const reviewStopped = useRef(false);
+    const [dialog, setDialog] = useState<Settings | null>(null);
     const [elapsed, setElapsed] = useState<number | null>(null);
     const [result, setResult] = useState<Result | null>(null);
     // Keep the selected line stable as deeper iterations replace the results.
@@ -47,7 +50,7 @@ function App() {
     const [analyzing, setAnalyzing] = useState(false);
     const analysisTask = useRef<Promise<void> | null>(null);
     const analyzedRevision = useRef<number | null>(null);
-    const limit = playing ? matchSettings.time : analysisSettings.time;
+    const limit = playing ? matchSettings.time : reviewing ? reviewSettings.time : analysisSettings.time;
     const mfen = game?.mfen;
     const position = useMemo(() => (mfen ? new Position(mfen) : null), [mfen]);
     const side = position?.side ?? Side.None;
@@ -191,8 +194,10 @@ function App() {
     }, [game, seek, playing]);
     const turn = sideName(side);
     const analyze = useCallback(
-        async (settings: AnalysisSettings | MatchSettings) => {
-            if (!game) return;
+        async (settings: Settings, snapshot: Game) => {
+            const side = new Position(snapshot.mfen).side;
+            const turn = sideName(side);
+            const kind = settings.mode;
             const controller = new AbortController();
             const active: ActiveSearch = { controller };
             search.current = active;
@@ -206,13 +211,14 @@ function App() {
                 data = await streamSearch(
                     {
                         time: settings.time,
-                        revision: game.revision,
+                        revision: snapshot.revision,
+                        score_kind: kind,
                         multipv: settings.mode === "match" ? 1 : settings.multipv
                     },
                     controller.signal,
                     (info, id) => {
                         active.id = id;
-                        setResult({ ...info, at: game.current, side: turn, final: false });
+                        setResult({ ...info, at: snapshot.current, side: turn, final: false });
                     }
                 );
             } catch (error) {
@@ -231,12 +237,12 @@ function App() {
                 setError(message);
                 return;
             }
-            const analysis = { ...data, at: game.current, side: turn, final: true };
-            dispatch(searched(side === Side.Black ? data.value : -data.value));
+            const analysis = { ...data, at: snapshot.current, side: turn, final: true };
+            dispatch(searched({ kind, comment: data.comment, value: side === Side.Black ? data.value : -data.value }));
             setResult(analysis);
             if (settings.mode === "match") await commitMove(data.mfen, analysis);
         },
-        [game, turn, side, dispatch, commitMove]
+        [dispatch, commitMove]
     );
 
     // Saving a score changes the Redux snapshot, but only a new position
@@ -248,7 +254,7 @@ function App() {
         }
         if (busy || !game || analyzedRevision.current === game.revision || !game.legal.some((m) => m !== "D")) return;
         analyzedRevision.current = game.revision;
-        const task = analyze(analysisSettings);
+        const task = analyze(analysisSettings, game);
         analysisTask.current = task;
         void task
             .catch((error) => {
@@ -264,7 +270,7 @@ function App() {
         if (!game.legal.length) setPlaying(false);
         else if (automatic) {
             if (game.legal.length === 1 && game.legal[0] === "D") void run(() => commitMove("D", null));
-            else void run(() => analyze(matchSettings));
+            else void run(() => analyze(matchSettings, game));
         }
     }, [playing, busy, game, automatic, run, commitMove, analyze, matchSettings]);
 
@@ -279,6 +285,7 @@ function App() {
                 )}
             </main>
         );
+    const supportsAnalysis = "comment" in game.evaluations[0];
     const reset = () => {
         if (window.confirm("棋譜を消去して初期局面に戻しますか？")) void run(() => change("board", {}));
     };
@@ -294,11 +301,36 @@ function App() {
                 await change("game", { record });
         });
 
+    const reviewRecord = (settings: ReviewSettings) =>
+        run(async () => {
+            setReviewSettings(settings);
+            reviewStopped.current = false;
+            setReviewing(true);
+            try {
+                let snapshot = game;
+                for (let current = 0; current <= game.moves.length && !reviewStopped.current; current++) {
+                    if (snapshot.current !== current) {
+                        snapshot = await request<Game>("current", { current, revision: snapshot.revision });
+                        dispatch(received(snapshot));
+                        setResult(null);
+                    }
+                    if (!reviewStopped.current && snapshot.legal.some((move) => move !== "D"))
+                        await analyze(settings, snapshot);
+                }
+            } finally {
+                setReviewing(false);
+            }
+        });
     const analysisStatus = searching ? "検討中" : "検討モード（探索停止中）";
-    const showArrows = !playing && !busy && (result?.final || (elapsed ?? 0) >= 0.2);
+    const showArrows = !playing && (!busy || reviewing) && (result?.final || (elapsed ?? 0) >= 0.2);
     const outcome = game.outcome ?? game.repetition ?? (!game.legal.length ? "合法手なし" : null);
     return (
         <main className="flex h-full flex-col">
+            {!supportsAnalysis && (
+                <p className="bg-amber-100 px-3 py-1 text-sm">
+                    評価値と解析コメントを保存するには、棋譜をエクスポートしてからサーバーを更新し、再読み込みしてください。
+                </p>
+            )}
             {(!game.notation || result?.variations.some((line) => !line.positions)) && (
                 <p className="bg-amber-100 px-3 py-1 text-sm">
                     読み筋再生を使うには、必要な棋譜をエクスポートしてからサーバーを更新し、再読み込みしてください。
@@ -319,6 +351,8 @@ function App() {
                                 settings.black === settings.white ? boardFlipped : settings.black === "Alex"
                             );
                             setPlaying(true);
+                        } else if (settings.mode === "review") {
+                            void reviewRecord(settings);
                         } else {
                             setAnalysisSettings(settings);
                             setAnalyzing(true);
@@ -346,11 +380,24 @@ function App() {
                             seek={seek}
                             busy={busy}
                             analyzing={analyzing}
+                            supportsAnalysis={supportsAnalysis}
+                            reviewing={reviewing}
+                            review={() => {
+                                if (!reviewing) return setDialog(reviewSettings);
+                                reviewStopped.current = true;
+                                void stopSearch();
+                            }}
                             reset={reset}
                             importRecord={importRecord}
                             status={
-                                outcome ||
-                                (playing ? turn + "番（" + player + "）" : analyzing ? analysisStatus : "自由操作")
+                                reviewing
+                                    ? "解析中（" + game.current + " / " + game.moves.length + " 手）"
+                                    : outcome ||
+                                      (playing
+                                          ? turn + "番（" + player + "）"
+                                          : analyzing
+                                            ? analysisStatus
+                                            : "自由操作")
                             }
                             elapsed={elapsed}
                             limit={limit}

@@ -47,11 +47,13 @@ pub struct Game {
     revision: u64,
 }
 
-// Index zero is the starting position. Both scores favor Black when positive.
+// Index zero is the starting position. All scores favor Black when positive.
 #[derive(Clone, Serialize, Debug, PartialEq)]
 struct Evaluation {
     static_value: Value,
     search_value: Option<Value>,
+    analysis_value: Option<Value>,
+    comment: Option<String>,
 }
 
 fn black_score(side: Side, value: Value) -> Value {
@@ -62,11 +64,29 @@ fn black_score(side: Side, value: Value) -> Value {
     }
 }
 
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ScoreKind {
+    #[default]
+    Match,
+    Analysis,
+    Review,
+}
+
 impl Evaluation {
+    fn set(&mut self, kind: ScoreKind, score: Option<Value>) {
+        match kind {
+            ScoreKind::Match => self.search_value = score,
+            ScoreKind::Analysis | ScoreKind::Review => self.analysis_value = score,
+        }
+    }
+
     fn new(position: &Position) -> Self {
         Self {
             static_value: black_score(position.side, HYBRID.evaluate(position)),
             search_value: None,
+            analysis_value: None,
+            comment: None,
         }
     }
 }
@@ -212,6 +232,8 @@ struct Record {
     startpos: String,
     moves: Vec<String>,
     search_values: Option<Vec<Option<Value>>>,
+    analysis_values: Option<Vec<Option<Value>>>,
+    comments: Option<Vec<Option<String>>>,
 }
 
 impl Record {
@@ -220,12 +242,27 @@ impl Record {
         for name in self.moves {
             game.append(&name)?;
         }
-        if let Some(scores) = self.search_values {
+        for (kind, scores) in [
+            (ScoreKind::Match, self.search_values),
+            (ScoreKind::Analysis, self.analysis_values),
+        ] {
+            let Some(scores) = scores else { continue };
             if scores.len() != game.evaluations.len() {
                 return Err((StatusCode::BAD_REQUEST, "評価値の数が棋譜と一致しません。"));
             }
             for (evaluation, saved) in game.evaluations.iter_mut().zip(scores) {
-                evaluation.search_value = saved;
+                evaluation.set(kind, saved);
+            }
+        }
+        if let Some(comments) = self.comments {
+            if comments.len() != game.evaluations.len() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "コメントの数が棋譜と一致しません。",
+                ));
+            }
+            for (evaluation, comment) in game.evaluations.iter_mut().zip(comments) {
+                evaluation.comment = comment;
             }
         }
         Ok(game)
@@ -305,6 +342,8 @@ pub async fn post_current(State(state): State<Shared>, Json(c): Json<Current>) -
 
 #[derive(Deserialize)]
 pub struct Go {
+    #[serde(default)]
+    score_kind: ScoreKind,
     multipv: Option<usize>,
     #[serde(deserialize_with = "Option::deserialize")]
     time: Option<f64>,
@@ -324,6 +363,8 @@ struct Variation {
 
 #[derive(Serialize, Default)]
 pub struct Bestmove {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comment: Option<String>,
     variations: Vec<Variation>,
     rates: alex::search::SearchRates,
     stats: alex::search::SearchStats,
@@ -375,6 +416,7 @@ impl Bestmove {
             })
             .collect();
         Self {
+            comment: None,
             mfen: variations[0].mfen.clone(),
             pv: variations[0].pv.clone(),
             variations,
@@ -401,7 +443,7 @@ struct Analysis {
     state: Shared,
     position: Position,
     revision: u64,
-    record_search: bool,
+    record_search: Option<ScoreKind>,
     id: u64,
     token: Weak<()>,
     time: Option<f64>,
@@ -426,7 +468,7 @@ impl Analysis {
                 "時間の上限は 0.1 秒以上で指定してください。",
             ));
         }
-        let record_search = go.mfen.is_none();
+        let record_search = go.mfen.is_none().then_some(go.score_kind);
         let mut game = state.lock().unwrap();
         let revision = game.revision;
         game.check_revision(go.revision)?;
@@ -470,17 +512,33 @@ impl Analysis {
                 }
             },
         );
+        let mut best = Bestmove::from_search(info.as_ref(), &root);
         let mut game = self.state.lock().unwrap();
         game.searches.remove(&self.id);
         game.check_revision(Some(self.revision))?;
-        if self.record_search && !disconnected() {
-            if let Some(result) = &info {
+        if let (Some(kind), Some(result)) = (self.record_search, &info) {
+            if !disconnected() {
                 let current = game.current;
-                game.evaluations[current].search_value = Some(black_score(root.side, result.value));
+                let evaluation = &mut game.evaluations[current];
+                let score = black_score(root.side, result.value);
+                evaluation.set(kind, Some(score));
+                if let ScoreKind::Review = kind {
+                    let first = &best.variations[0];
+                    let line = first
+                        .notation
+                        .iter()
+                        .map(|m| m.text.as_str())
+                        .chain(first.outcome)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let comment = format!("評価値 {score:+}（先手視点） 読み筋 {line}");
+                    evaluation.comment = Some(comment.clone());
+                    best.comment = Some(comment);
+                }
             }
         }
         drop(game);
-        Ok(Bestmove::from_search(info.as_ref(), &root))
+        Ok(best)
     }
 }
 
@@ -734,6 +792,7 @@ mod tests {
             post_bestmove(
                 State(state.clone()),
                 Json(Go {
+                    score_kind: ScoreKind::Match,
                     multipv: None,
                     time: Some(0.3),
                     revision: Some(first.revision),
@@ -759,6 +818,65 @@ mod tests {
         );
         let branch = game.play("A2A3").unwrap();
         assert_eq!(branch.evaluations[1].search_value, None);
+    }
+
+    #[tokio::test]
+    async fn analysis_replaces_only_the_analysis_score() {
+        let state = Arc::new(Mutex::new(Game::default()));
+        {
+            let mut game = state.lock().unwrap();
+            let _ = game.play("B1A3").unwrap();
+            game.evaluations[1].search_value = Some(42);
+            game.evaluations[1].analysis_value = Some(9999);
+        }
+        let go = serde_json::from_str(r#"{"time":0.3,"score_kind":"analysis"}"#).unwrap();
+        let result = post_bestmove(State(state.clone()), Json(go)).await.unwrap();
+        let mut game = state.lock().unwrap();
+        let snapshot = game.seek(0).unwrap();
+        assert_eq!(snapshot.evaluations[1].search_value, Some(42));
+        assert_eq!(snapshot.evaluations[1].analysis_value, Some(-result.value));
+        assert_eq!(
+            game.play("A2A3").unwrap().evaluations[1].analysis_value,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn only_review_records_the_top_line_and_its_original_score() {
+        let state = Arc::new(Mutex::new(Game::default()));
+        let _ = state.lock().unwrap().play("B1A3").unwrap();
+        let search = |score_kind| {
+            post_bestmove(
+                State(state.clone()),
+                Json(Go {
+                    score_kind,
+                    time: Some(0.3),
+                    multipv: Some(2),
+                    revision: None,
+                    mfen: None,
+                }),
+            )
+        };
+        let review = search(ScoreKind::Review).await.unwrap();
+        let first = &review.variations[0];
+        let line = first
+            .notation
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let expected = format!("評価値 {:+}（先手視点） 読み筋 {line}", -first.value);
+        assert_eq!(review.comment.as_ref(), Some(&expected));
+        for kind in [ScoreKind::Analysis, ScoreKind::Match] {
+            assert!(search(kind).await.unwrap().comment.is_none());
+            assert_eq!(
+                state.lock().unwrap().evaluations[1].comment.as_ref(),
+                Some(&expected)
+            );
+        }
+        let mut game = state.lock().unwrap();
+        let _ = game.seek(0).unwrap();
+        assert!(game.play("A2A3").unwrap().evaluations[1].comment.is_none());
     }
 
     #[tokio::test]
@@ -804,6 +922,7 @@ mod tests {
     async fn stream_publishes_ranked_depths_then_one_final_result() {
         let state = Arc::new(Mutex::new(Game::default()));
         let go = Go {
+            score_kind: ScoreKind::Match,
             time: Some(0.3),
             revision: Some(0),
             mfen: None,
@@ -866,6 +985,7 @@ mod tests {
     fn invalid_count_and_cancelled_stream_do_not_update_the_record() {
         let state = Arc::new(Mutex::new(Game::default()));
         let go = |multipv| Go {
+            score_kind: ScoreKind::Match,
             time: Some(1.0),
             revision: None,
             mfen: None,
@@ -886,6 +1006,7 @@ mod tests {
     async fn analysis_does_not_change_the_record() {
         let state = Arc::new(Mutex::new(Game::default()));
         let go = Go {
+            score_kind: ScoreKind::Match,
             multipv: None,
             time: Some(1.0),
             revision: Some(0),
@@ -957,6 +1078,12 @@ mod tests {
             startpos: end.startpos.clone(),
             moves: end.moves.clone(),
             search_values: Some(vec![None, Some(123), None]),
+            analysis_values: Some(vec![Some(45), Some(-7), None]),
+            comments: Some(vec![
+                None,
+                Some("評価値 +12（先手視点） 読み筋 ▲騎a3".into()),
+                None,
+            ]),
         };
         let state = Arc::new(Mutex::new(Game::default()));
         let restored = post_game(
@@ -974,6 +1101,11 @@ mod tests {
         assert_eq!(restored.moves, end.moves);
         assert_eq!(restored.notation[0].text, "▲譲位");
         assert_eq!(restored.notation[1].text, "▲騎a3");
+        assert_eq!(
+            restored.evaluations[1].comment.as_deref(),
+            Some("評価値 +12（先手視点） 読み筋 ▲騎a3")
+        );
+        assert_eq!(restored.evaluations[1].analysis_value, Some(-7));
         assert_eq!(restored.evaluations[1].search_value, Some(123));
         assert_eq!(
             restored.evaluations[1].static_value,
@@ -991,6 +1123,8 @@ mod tests {
                 startpos: INITIAL.into(),
                 moves: vec!["B1A3".into(), reply.into()],
                 search_values,
+                analysis_values: None,
+                comments: None,
             };
             post_game(State(state.clone()), Ok(Json(Import { revision, record })))
         };

@@ -6,6 +6,9 @@ type Props = {
     seek: (n: number) => void;
     busy: boolean;
     analyzing: boolean;
+    supportsAnalysis: boolean;
+    reviewing: boolean;
+    review: () => void;
     playing: boolean;
     flipped: boolean;
     flip: () => void;
@@ -21,7 +24,9 @@ type Props = {
 
 function exportRecord({ startpos, moves, evaluations }: Game) {
     const search_values = evaluations.map((score) => score.search_value);
-    const json = JSON.stringify({ startpos, moves, search_values }, null, 2);
+    const analysis_values = evaluations.map((score) => score.analysis_value);
+    const comments = evaluations.some((e) => e.comment) ? evaluations.map((e) => e.comment) : undefined;
+    const json = JSON.stringify({ startpos, moves, search_values, analysis_values, comments }, null, 2);
     const url = URL.createObjectURL(new Blob([json], { type: "application/json" }));
     const link = document.createElement("a");
     link.href = url;
@@ -37,8 +42,8 @@ function Record({ game, seek }: Pick<Props, "game" | "seek">) {
         const row = active.current;
         const list = row?.parentElement;
         if (row && list) {
-            if (row.offsetTop < list.scrollTop) list.scrollTop = row.offsetTop;
-            if (row.offsetTop + row.offsetHeight > list.scrollTop + list.clientHeight)
+            if (row.offsetTop < list.scrollTop || row.offsetHeight > list.clientHeight) list.scrollTop = row.offsetTop;
+            else if (row.offsetTop + row.offsetHeight > list.scrollTop + list.clientHeight)
                 list.scrollTop = row.offsetTop + row.offsetHeight - list.clientHeight;
         }
     }, [current]);
@@ -83,13 +88,20 @@ function Record({ game, seek }: Pick<Props, "game" | "seek">) {
                     <button
                         key={i}
                         title={game.notation?.[i - 1]?.description}
-                        className="grid w-full grid-cols-[2rem_auto] items-center text-left
+                        className="grid w-full grid-cols-[2rem_max-content_minmax(0,1fr)] items-center text-left
                             enabled:hover:bg-[darksalmon] aria-[current=step]:bg-[lightsalmon]"
                         ref={i === current ? active : null}
                         aria-current={i === current ? "step" : undefined}
                         onClick={() => seek(i)}>
                         <small className="text-center">{i}</small>
                         <span className="whitespace-nowrap">{game.notation?.[i - 1]?.text ?? move}</span>
+                        {game.evaluations[i].comment && (
+                            <span
+                                title={game.evaluations[i].comment ?? undefined}
+                                className="mx-2 truncate text-xs text-emerald-950">
+                                {game.evaluations[i].comment}
+                            </span>
+                        )}
                     </button>
                 ))}
             </div>
@@ -102,6 +114,9 @@ export default function SideMenu({
     seek,
     busy,
     analyzing,
+    supportsAnalysis,
+    reviewing,
+    review,
     playing,
     flipped,
     flip,
@@ -121,7 +136,7 @@ export default function SideMenu({
     const stop = "border border-red-800 bg-red-700 text-white enabled:hover:bg-red-800 disabled:opacity-60";
     return (
         <aside
-            className="flex h-full min-w-0 flex-1 flex-col gap-2 pl-2 max-[800px]:h-[16.5rem] max-[800px]:flex-none
+            className="flex h-full min-w-0 flex-1 flex-col gap-2 pl-2 max-[800px]:h-[19rem] max-[800px]:flex-none
                 max-[800px]:pl-0">
             <div
                 className="flex flex-wrap items-baseline justify-between gap-x-1 text-sm"
@@ -158,11 +173,20 @@ export default function SideMenu({
                     ) : (
                         <button
                             className={analyzing ? stop : button}
-                            disabled={playing || busy || (!analyzing && !canSearch)}
+                            disabled={!supportsAnalysis || playing || busy || (!analyzing && !canSearch)}
                             onClick={analyze}>
                             {analyzing ? "検討終了" : "検討"}
                         </button>
                     )}
+                    <button
+                        className={reviewing ? stop : button}
+                        disabled={
+                            !supportsAnalysis ||
+                            (!reviewing && (playing || busy || analyzing || (!game.moves.length && !canSearch)))
+                        }
+                        onClick={review}>
+                        {reviewing ? "解析中止" : "解析"}
+                    </button>
                     <button className={button} aria-pressed={flipped} onClick={flip}>
                         盤面反転
                     </button>

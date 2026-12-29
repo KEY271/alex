@@ -8,17 +8,21 @@ type Props = {
 };
 
 const MAX_SCORE = 3000;
-const signed = (n: number) => (n > 0 ? "+" : "") + n;
+const signed = (n: number | null) => (n == null ? "—" : (n > 0 ? "+" : "") + n);
 
 export default function EvaluationGraph({ game: { current, evaluations }, seek, disabled }: Props) {
     const [hover, setHover] = useState<number | null>(null);
+    const [showStatic, setShowStatic] = useState(false);
+    const series = [
+        { key: "static_value", color: "#1d4ed8", radius: 3 },
+        { key: "search_value", color: "#c2410c", radius: 4 },
+        { key: "analysis_value", color: "#047857", radius: 3 }
+    ] as const;
+    const visible = series.filter(({ key }) => showStatic || key !== "static_value");
     const last = evaluations.length - 1;
     const index = !disabled && hover !== null && hover <= last ? hover : current;
-    const { static_value, search_value } = evaluations[index];
-    const peak = evaluations.reduce(
-        (max, e) => Math.max(max, Math.abs(e.static_value), Math.abs(e.search_value ?? 0)),
-        100
-    );
+    const { static_value, search_value, analysis_value } = evaluations[index];
+    const peak = evaluations.reduce((max, e) => Math.max(max, ...visible.map(({ key }) => Math.abs(e[key] ?? 0))), 100);
     const limit = Math.min(MAX_SCORE, Math.ceil(peak / 100) * 100);
     const x = (i: number) => (last ? (100 * i) / last : 0);
     const y = (score: number) => 50 - (50 * Math.max(-limit, Math.min(limit, score))) / limit;
@@ -32,8 +36,12 @@ export default function EvaluationGraph({ game: { current, evaluations }, seek, 
             <div className="flex flex-wrap items-center gap-x-3">
                 <h2 className="text-sm font-semibold">評価値（先手視点）</h2>
                 <span>{index} 手</span>
-                <span className="text-blue-800">━ 静的 {signed(static_value)}</span>
-                <span className="text-orange-800">● 探索 {search_value === null ? "—" : signed(search_value)}</span>
+                <span className="text-orange-700">● 対局 {signed(search_value)}</span>
+                <span className="text-emerald-700">● 解析・検討 {signed(analysis_value)}</span>
+                <label className="flex items-center gap-1 text-blue-700">
+                    <input type="checkbox" checked={showStatic} onChange={(e) => setShowStatic(e.target.checked)} />
+                    静的評価 {showStatic && signed(static_value)}
+                </label>
             </div>
             <div className="relative ml-12 mr-2 mt-1 flex-1">
                 <div
@@ -63,41 +71,39 @@ export default function EvaluationGraph({ game: { current, evaluations }, seek, 
                                 strokeDasharray="3 3"
                             />
                         )}
-                        <svg viewBox="0 0 100 100" preserveAspectRatio="none" overflow="visible">
-                            <polyline
-                                points={evaluations.map((e, i) => x(i) + "," + y(e.static_value)).join(" ")}
-                                fill="none"
-                                stroke="#1d4ed8"
-                                strokeWidth="2"
-                                strokeLinejoin="round"
-                                vectorEffect="non-scaling-stroke"
-                            />
-                        </svg>
-                        {evaluations.map(
-                            (e, i) =>
-                                (i === index || Math.abs(e.static_value) > MAX_SCORE) && (
-                                    <circle
-                                        key={i}
-                                        cx={x(i) + "%"}
-                                        cy={y(e.static_value) + "%"}
-                                        r={i === index ? 4 : 3}
-                                        fill="#1d4ed8"
-                                    />
-                                )
-                        )}
-                        {evaluations.map(
-                            (e, i) =>
-                                e.search_value !== null && (
-                                    <circle
-                                        key={i}
-                                        cx={x(i) + "%"}
-                                        cy={y(e.search_value) + "%"}
-                                        r="3.5"
-                                        fill="#c2410c"
-                                        stroke="white"
-                                    />
-                                )
-                        )}
+                        {visible.map(({ key, color, radius }) => {
+                            const points = evaluations.flatMap((score, i) => {
+                                const value = score[key];
+                                return value == null ? [] : [{ i, value }];
+                            });
+                            return (
+                                <g key={key}>
+                                    <svg viewBox="0 0 100 100" preserveAspectRatio="none" overflow="visible">
+                                        <polyline
+                                            points={points.map(({ i, value }) => x(i) + "," + y(value)).join(" ")}
+                                            fill="none"
+                                            stroke={color}
+                                            strokeWidth="2"
+                                            strokeLinejoin="round"
+                                            vectorEffect="non-scaling-stroke"
+                                        />
+                                    </svg>
+                                    {points.map(
+                                        ({ i, value }) =>
+                                            (key !== "static_value" || i === index || Math.abs(value) > MAX_SCORE) && (
+                                                <circle
+                                                    key={i}
+                                                    cx={x(i) + "%"}
+                                                    cy={y(value) + "%"}
+                                                    r={radius}
+                                                    fill={color}
+                                                    stroke="white"
+                                                />
+                                            )
+                                    )}
+                                </g>
+                            );
+                        })}
                     </svg>
                 </button>
             </div>
