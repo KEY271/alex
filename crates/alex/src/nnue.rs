@@ -249,7 +249,7 @@ impl Accumulator<'_> {
                     them[n] = b;
                     n += 1;
                 });
-                acc.predict(p.side, &us[..n], &them[..n])
+                acc.forward::<true>(p.side, &us[..n], &them[..n])
                     .expect("valid position features")
             }
         };

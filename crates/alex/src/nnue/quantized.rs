@@ -53,10 +53,12 @@ impl<const N: usize> Dense<N> {
     fn apply(&self, x: &[u8]) -> [i32; N] {
         debug_assert_eq!(x.len(), self.weights.len());
         let mut out = self.bias;
+        // Each u8 × i8 product fits in i16. Widen before accumulating.
+        // The single-output dot product vectorizes better without a zero test.
         for (&a, row) in x.iter().zip(&self.weights) {
-            if a != 0 {
+            if N == 1 || a != 0 {
                 for j in 0..N {
-                    out[j] += i32::from(a) * i32::from(row[j]);
+                    out[j] += i32::from(i16::from(a) * i16::from(row[j]));
                 }
             }
         }
@@ -69,7 +71,7 @@ fn activate(v: i32) -> u8 {
 }
 
 fn product(a: u8, b: u8) -> u8 {
-    ((u32::from(a) * u32::from(b) + 127) / 255) as u8
+    ((u16::from(a) * u16::from(b) + 127) / 255) as u8
 }
 
 fn pair(input: &[u8], out: &mut [u8]) {
@@ -186,6 +188,26 @@ impl Accumulator<'_> {
         {
             return Err("Invalid sparse inputs");
         }
+        self.forward::<false>(side, us, them)
+    }
+
+    /// Only position-derived views are guaranteed to be exact counterparts.
+    pub(super) fn forward<const PAIRED: bool>(
+        &mut self,
+        side: Side,
+        us: &[usize],
+        them: &[usize],
+    ) -> Result<f32> {
+        let extras = if self.net.stage < 3 {
+            None
+        } else if PAIRED {
+            Some(geometry::encode_views([us, them], self.net.stage == 4)?)
+        } else {
+            Some([
+                geometry::encode(us, self.net.stage == 4)?,
+                geometry::encode(them, self.net.stage == 4)?,
+            ])
+        };
         let mut input = [0; FT * 2];
         for ((color, indices), view) in [(side, us), (!side, them)]
             .into_iter()
@@ -227,39 +249,50 @@ impl Accumulator<'_> {
                     let j = diff.trailing_zeros() as usize;
                     let sign = if bits & (1 << j) != 0 { 1 } else { -1 };
                     let idx = i * 64 + j;
-                    let mut add = |row: usize| {
-                        let width = self.net.width;
-                        for (v, w) in sum
-                            .iter_mut()
-                            .zip(&self.net.rows[row * width..(row + 1) * width])
-                        {
-                            *v += sign * i32::from(*w);
-                        }
-                    };
-                    add(idx);
-                    if conditioned && idx < 1344 {
-                        add(INPUTS + bucket(c) * 1344 + idx);
-                    }
+                    let width = self.net.width;
+                    let row = |k: usize| &self.net.rows[k * width..(k + 1) * width];
+                    let dst = &mut sum[..width];
+                    let base = row(idx);
                     if conditioned && idx < 1280 {
-                        add(relative(c, idx));
+                        // Combine all three board embeddings before writing the accumulator.
+                        let bucket_row = row(INPUTS + bucket(c) * 1344 + idx);
+                        let offset = row(relative(c, idx));
+                        for k in 0..width {
+                            let delta = i32::from(base[k])
+                                + i32::from(bucket_row[k])
+                                + i32::from(offset[k]);
+                            dst[k] += sign * delta;
+                        }
+                    } else {
+                        for (v, &w) in dst.iter_mut().zip(base) {
+                            *v += sign * i32::from(w);
+                        }
+                        if conditioned && idx < 1344 {
+                            for (v, &w) in dst.iter_mut().zip(row(INPUTS + bucket(c) * 1344 + idx))
+                            {
+                                *v += sign * i32::from(w);
+                            }
+                        }
                     }
                     diff &= diff - 1;
                 }
             }
             *active = next;
-            if self.net.stage >= 3 {
-                let extra = geometry::encode(indices, self.net.stage == 4)?;
+            if let Some(extras) = &extras {
+                let extra = &extras[usize::from(side != color)];
                 let local = &mut sum[self.net.width..];
-                local.fill(0);
+                local[..64].fill(0);
                 if self.net.stage == 4 {
+                    let mut threats = [0i32; 64];
                     for &index in &extra[20..] {
                         let Some(row) = self.net.threats.get(index as usize) else {
                             break;
                         };
-                        for (v, &w) in local[64..].iter_mut().zip(row) {
+                        for (v, &w) in threats.iter_mut().zip(row) {
                             *v += i32::from(w);
                         }
                     }
+                    local[64..].copy_from_slice(&threats);
                 }
                 for (dst, group) in local.chunks_exact_mut(32).zip(extra[..20].chunks_exact(10)) {
                     for &i in group {
@@ -318,6 +351,11 @@ mod tests {
 
     #[test]
     fn fixed_point_boundaries_and_invalid_headers() {
+        let dense = Dense {
+            weights: vec![[i8::MIN, i8::MAX]; 2],
+            bias: [0; 2],
+        };
+        assert_eq!(dense.apply(&[255, 255]), [-65280, 64770]);
         assert_eq!(product(255, 255), 255);
         assert_eq!(product(127, 1), 0);
         assert_eq!(product(128, 1), 1);
@@ -372,7 +410,15 @@ mod tests {
                 a.push(x);
                 b.push(y);
             });
-            let score = acc.predict(p.side, &a, &b).unwrap();
+            // Compare both normalized perspectives, including repeated threats.
+            let shared = geometry::encode_views([&a, &b], true).unwrap();
+            for (mut actual, indices) in shared.into_iter().zip([&a, &b]) {
+                let mut expected = geometry::encode(indices, true).unwrap();
+                actual[20..].sort_unstable();
+                expected[20..].sort_unstable();
+                assert_eq!(actual, expected);
+            }
+            let score = acc.forward::<true>(p.side, &a, &b).unwrap();
             assert_eq!(score, model.accumulator().predict(p.side, &a, &b).unwrap());
             for i in a.iter_mut().chain(&mut b) {
                 if *i < 1280 || (1344..1472).contains(i) {

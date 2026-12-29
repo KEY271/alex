@@ -1,4 +1,4 @@
-//! Extra features reconstructed from one legacy sparse view. Training and search
+//! Extra features reconstructed from sparse views. Training and search
 //! share this implementation, including the handling of blockers and board edges.
 use crate::{
     bitboard::KG_BITBOARD,
@@ -26,58 +26,119 @@ fn squares(mut bits: u64) -> impl Iterator<Item = usize> {
     })
 }
 
-fn attacks(kind: usize, sq: usize, occ: u64) -> u64 {
+fn attacks(kind: usize, sq: usize, occ: u64) -> (u64, u64) {
     let side = if kind < 10 { Side::Black } else { Side::White };
     let piece = kind % 10 + 1 + 16 * (kind / 10);
     let basic = KG_BITBOARD.movable_sq[piece][sq];
-    basic
+    let rays = if kind % 10 >= 7 {
+        KG_BITBOARD.arrow_attacks(occ, Square::from_usize(sq).unwrap())
+    } else {
+        0
+    };
+    let targets = basic
         | match kind % 10 {
             1 => KG_BITBOARD.heavy_attacks(1 << sq, occ, side),
-            8 | 9 => KG_BITBOARD.arrow_attacks(occ, Square::from_usize(sq).unwrap()),
+            8 | 9 => rays,
             _ => 0,
-        }
+        };
+    (targets, rays)
+}
+
+fn ray_index(
+    side: usize,
+    load: usize,
+    src: usize,
+    dst: usize,
+    target: usize,
+    range: usize,
+) -> usize {
+    let dx = (dst % 8) as i32 - (src % 8) as i32;
+    let dy = (dst / 8) as i32 - (src / 8) as i32;
+    let dir = (dy.signum() + 1) * 3 + dx.signum() + 1;
+    let dir = (dir - i32::from(dir > 4)) as usize;
+    400 + (((side * 3 + load) * 8 + dir) * 21 + target) * 3 + range
 }
 
 /// Each royal has eight local cells, a status and an attack count. The final
 /// embedding index denotes padding, including the cells of a captured royal.
 pub fn encode(indices: &[usize], threats: bool) -> Result<[u16; SLOTS], &'static str> {
-    let crown = indices
-        .iter()
-        .find(|&&i| (1344..1408).contains(&i))
-        .ok_or("Missing crown")?
-        - 1344;
-    let flip = if crown % 8 >= 4 { 7 } else { 0 };
-    let crown = crown ^ flip;
+    Ok(encode_views([indices], threats)?[0])
+}
+
+fn flip(crown: usize) -> usize {
+    if crown % 8 >= 4 {
+        7
+    } else {
+        0
+    }
+}
+
+/// The second view, when supplied, must describe the same position rotated
+/// by 180 degrees with colors swapped. Threat order is immaterial for sums.
+pub(super) fn encode_views<const N: usize>(
+    views: [&[usize]; N],
+    threats: bool,
+) -> Result<[[u16; SLOTS]; N], &'static str> {
+    const {
+        assert!(N == 1 || N == 2);
+    }
+    let indices = views[0];
+    let mut crowns = [0; N];
+    for (c, view) in crowns.iter_mut().zip(views) {
+        *c = view
+            .iter()
+            .find(|&&i| (1344..1408).contains(&i))
+            .ok_or("Missing crown")?
+            - 1344;
+    }
+    // Work in the first normalized view. The other view always reverses
+    // ranks, and reverses files only when both crowns use the same flip.
+    let masks: [usize; N] = std::array::from_fn(|i| {
+        if i == 0 {
+            0
+        } else {
+            63 ^ flip(crowns[0]) ^ flip(crowns[i])
+        }
+    });
     let mut board = [EMPTY; 64];
     let mut occ = 0u64;
-    let mut royals = [None; 2];
+    let mut royals = [[None; 2]; 2];
     for &i in indices {
         if i >= 1280 {
             continue;
         }
-        let sq = (i % 64) ^ flip;
+        let sq = (i % 64) ^ flip(crowns[0]);
         let kind = i / 64;
         if board[sq] != EMPTY {
             return Err("Duplicate occupied square");
         }
         board[sq] = kind;
         occ |= 1 << sq;
-        if kind == 2 || kind == 3 {
-            royals[kind - 2] = Some(sq);
+        if matches!(kind % 10, 2 | 3) {
+            royals[kind / 10][kind % 10 - 2] = Some(sq);
         }
     }
-    let mut out = [THREAT_ROWS as u16; SLOTS];
-    out[..20].fill(ROYAL_ROWS as u16);
-    let mut slots = out[20..].iter_mut();
-    let mut push = |index: usize| -> Result<(), &'static str> {
-        *slots.next().ok_or("Too many threats")? = index as u16;
+    let mut out = [[THREAT_ROWS as u16; SLOTS]; N];
+    for row in &mut out {
+        row[..20].fill(ROYAL_ROWS as u16);
+    }
+    let mut slot = 20;
+    let mut push = |pair: [usize; N]| -> Result<(), &'static str> {
+        if slot >= SLOTS {
+            return Err("Too many threats");
+        }
+        for (row, index) in out.iter_mut().zip(pair) {
+            row[slot] = index as u16;
+        }
+        slot += 1;
         Ok(())
     };
+    let relative_kind = |kind: usize, view: usize| ((kind / 10) ^ view) * 10 + kind % 10;
     let mut effects = [[0usize; 64]; 2];
     for sq in squares(occ) {
         let kind = board[sq];
         let side = kind / 10;
-        let targets = attacks(kind, sq, occ);
+        let (targets, rays) = attacks(kind, sq, occ);
         for dst in squares(targets) {
             effects[side][dst] += 1;
         }
@@ -85,7 +146,9 @@ pub fn encode(indices: &[usize], threats: bool) -> Result<[u16; SLOTS], &'static
             continue;
         }
         for dst in squares(targets & occ) {
-            push(kind * 20 + board[dst])?;
+            push(std::array::from_fn(|v| {
+                relative_kind(kind, v) * 20 + relative_kind(board[dst], v)
+            }))?;
         }
         if kind % 10 < 7 {
             continue;
@@ -93,79 +156,95 @@ pub fn encode(indices: &[usize], threats: bool) -> Result<[u16; SLOTS], &'static
         let load = kind % 10 - 7;
         let arrow = indices.contains(&(1304 + side * 32));
         if arrow && load < 2 {
-            push(3436 + side * 2 + load)?;
+            push(std::array::from_fn(|v| 3436 + (side ^ v) * 2 + load))?;
         }
         // A clear line is needed for both shooting and returning a loose arrow.
-        let rays = KG_BITBOARD.arrow_attacks(occ, Square::from_usize(sq).unwrap());
         for dst in squares(rays & occ) {
-            let dx = (dst % 8) as i32 - (sq % 8) as i32;
-            let dy = (dst / 8) as i32 - (sq / 8) as i32;
-            let dir = (dy.signum() + 1) * 3 + dx.signum() + 1;
-            let dir = (dir - i32::from(dir > 4)) as usize;
-            let range = match dx.abs().max(dy.abs()) {
+            let range = match (dst % 8).abs_diff(sq % 8).max((dst / 8).abs_diff(sq / 8)) {
                 1 => 0,
                 2 | 3 => 1,
                 _ => 2,
             };
             let target = board[dst];
-            push(400 + (((side * 3 + load) * 8 + dir) * 21 + target) * 3 + range)?;
+            push(std::array::from_fn(|v| {
+                ray_index(
+                    side ^ v,
+                    load,
+                    sq ^ masks[v],
+                    dst ^ masks[v],
+                    relative_kind(target, v),
+                    range,
+                )
+            }))?;
             if load < 2 && target == side * 10 + 6 {
-                push(3424 + (side * 2 + load) * 3 + range)?;
+                push(std::array::from_fn(|v| {
+                    3424 + ((side ^ v) * 2 + load) * 3 + range
+                }))?;
             }
         }
     }
     if threats {
         for side in 0..2 {
             if indices.contains(&(1304 + side * 32)) && indices.contains(&(1308 + side * 32)) {
-                push(3440 + side)?;
+                push(std::array::from_fn(|v| 3440 + (side ^ v)))?;
             }
         }
     }
-    for (r, location) in royals.into_iter().enumerate() {
-        let base = r * 10;
-        out[base + 8] = (576 + r * 4 + 3) as u16;
-        let Some(sq) = location else {
-            continue;
-        };
-        let status = if sq == crown {
-            0
-        } else if indices.contains(&1474) {
-            2
-        } else {
-            1
-        };
-        out[base + 8] = (576 + r * 4 + status) as u16;
-        out[base + 9] = (584 + effects[1][sq].min(2)) as u16;
-        let pattern = KG_BITBOARD.movable_sq[3 + r][sq];
-        for (dir, (dx, dy)) in [
-            (-1, -1),
-            (0, -1),
-            (1, -1),
-            (-1, 0),
-            (1, 0),
-            (-1, 1),
-            (0, 1),
-            (1, 1),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let x = (sq % 8) as i32 + dx;
-            let y = (sq / 8) as i32 + dy;
-            let (owner, attack, defense, mobile) = if (0..8).contains(&x) && (0..8).contains(&y) {
-                let dst = (y * 8 + x) as usize;
-                let mobile = usize::from(pattern & (1 << dst) != 0);
-                (
-                    board[dst] / 10,
-                    effects[1][dst].min(2),
-                    (effects[0][dst] - mobile).min(2),
-                    mobile,
-                )
-            } else {
-                (3, 0, 0, 0)
+    for (side, out) in out.iter_mut().enumerate() {
+        let mask = masks[side];
+        let crown = crowns[side] ^ flip(crowns[side]);
+        for (r, location) in royals[side].into_iter().enumerate() {
+            let base = r * 10;
+            out[base + 8] = (576 + r * 4 + 3) as u16;
+            let Some(sq) = location else {
+                continue;
             };
-            out[base + dir] =
-                ((((dir * 4 + owner) * 3 + attack) * 3 + defense) * 2 + mobile) as u16;
+            let sq = sq ^ mask;
+            let status = if sq == crown {
+                0
+            } else if views[side].contains(&1474) {
+                2
+            } else {
+                1
+            };
+            out[base + 8] = (576 + r * 4 + status) as u16;
+            out[base + 9] = (584 + effects[1 - side][sq ^ mask].min(2)) as u16;
+            let pattern = KG_BITBOARD.movable_sq[3 + r][sq];
+            for (dir, (dx, dy)) in [
+                (-1, -1),
+                (0, -1),
+                (1, -1),
+                (-1, 0),
+                (1, 0),
+                (-1, 1),
+                (0, 1),
+                (1, 1),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let x = (sq % 8) as i32 + dx;
+                let y = (sq / 8) as i32 + dy;
+                let (owner, attack, defense, mobile) = if (0..8).contains(&x) && (0..8).contains(&y)
+                {
+                    let dst = (y * 8 + x) as usize;
+                    let mobile = usize::from(pattern & (1 << dst) != 0);
+                    (
+                        if board[dst ^ mask] == EMPTY {
+                            2
+                        } else {
+                            (board[dst ^ mask] / 10) ^ side
+                        },
+                        effects[1 - side][dst ^ mask].min(2),
+                        (effects[side][dst ^ mask] - mobile).min(2),
+                        mobile,
+                    )
+                } else {
+                    (3, 0, 0, 0)
+                };
+                out[base + dir] =
+                    ((((dir * 4 + owner) * 3 + attack) * 3 + defense) * 2 + mobile) as u16;
+            }
         }
     }
     Ok(out)
