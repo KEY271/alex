@@ -7,6 +7,7 @@ type Props = {
     disabled: boolean;
 };
 
+const MAX_SCORE = 3000;
 const signed = (n: number) => (n > 0 ? "+" : "") + n;
 
 export default function EvaluationGraph({ game: { current, evaluations }, seek, disabled }: Props) {
@@ -18,9 +19,9 @@ export default function EvaluationGraph({ game: { current, evaluations }, seek, 
         (max, e) => Math.max(max, Math.abs(e.static_value), Math.abs(e.search_value ?? 0)),
         100
     );
-    const limit = Math.ceil(peak / 100) * 100;
+    const limit = Math.min(MAX_SCORE, Math.ceil(peak / 100) * 100);
     const x = (i: number) => (last ? (100 * i) / last : 0);
-    const y = (score: number) => 50 - (50 * score) / limit;
+    const y = (score: number) => 50 - (50 * Math.max(-limit, Math.min(limit, score))) / limit;
     const nearest = (e: React.MouseEvent) => {
         const rect = e.currentTarget.getBoundingClientRect();
         return Math.round(last * Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)));
@@ -72,7 +73,18 @@ export default function EvaluationGraph({ game: { current, evaluations }, seek, 
                                 vectorEffect="non-scaling-stroke"
                             />
                         </svg>
-                        <circle cx={x(index) + "%"} cy={y(static_value) + "%"} r="4" fill="#1d4ed8" />
+                        {evaluations.map(
+                            (e, i) =>
+                                (i === index || Math.abs(e.static_value) > MAX_SCORE) && (
+                                    <circle
+                                        key={i}
+                                        cx={x(i) + "%"}
+                                        cy={y(e.static_value) + "%"}
+                                        r={i === index ? 4 : 3}
+                                        fill="#1d4ed8"
+                                    />
+                                )
+                        )}
                         {evaluations.map(
                             (e, i) =>
                                 e.search_value !== null && (
