@@ -22,7 +22,9 @@ async fn main() {
         .route("/api/board", post(post_board))
         .route("/api/move", post(post_move))
         .route("/api/current", post(post_current))
-        .route("/api/bestmove", post(post_bestmove));
+        .route("/api/bestmove", post(post_bestmove))
+        .route("/api/bestmove/stream", post(api::post_stream))
+        .route("/api/bestmove/stop", post(api::post_stop));
     if !args.contains(&"--server-only".to_string()) {
         let static_dir = ServeDir::new("static");
         app = app.nest_service("/", static_dir);
@@ -32,7 +34,8 @@ async fn main() {
     let app = app.with_state(state).layer(
         CorsLayer::new()
             .allow_origin(origins)
-            .allow_headers([CONTENT_TYPE]),
+            .allow_headers([CONTENT_TYPE])
+            .expose_headers([api::SEARCH_ID]),
     );
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3001")

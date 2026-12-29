@@ -45,7 +45,9 @@ version = "0.1.0"
 dependencies = [
  "alex",
  "axum",
+ "futures-util",
  "serde",
+ "serde_json",
  "tokio",
  "tower-http",
 ]

@@ -54,6 +54,11 @@ pub struct SearchRates {
 }
 
 impl SearchInfo {
+    /// Ranked root moves, scores and continuations excluding the root move.
+    pub fn variations(&self) -> impl Iterator<Item = &(Move, Value, Vec<Move>)> {
+        self.ranked.iter().map(|&i| &self.root_moves[i])
+    }
+
     pub fn rates(&self) -> SearchRates {
         let ratio = |a: u64, b: u64| (b != 0).then(|| a as f64 / b as f64);
         let s = &self.stats;
@@ -69,7 +74,7 @@ impl SearchInfo {
     }
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct Iteration {
     pub depth: usize,
     pub nodes: u64,
@@ -83,6 +88,7 @@ const REVERSE_FUTILITY_PER_PLY: Value = 220;
 const REVERSE_FUTILITY_ADJUSTMENT: Value = 40;
 
 struct TimeKeeper<'a> {
+    cancelled: &'a dyn Fn() -> bool,
     visited: u64,
     static_scores: [Option<Value>; MAX_PLY],
     stats: SearchStats,
@@ -101,6 +107,7 @@ impl<'a> TimeKeeper<'a> {
     fn new(duration: Duration, evaluator: &'a Evaluator) -> Self {
         Self {
             evaluator,
+            cancelled: &|| false,
             visited: 0,
             static_scores: [None; MAX_PLY],
             stats: SearchStats::default(),
@@ -116,7 +123,7 @@ impl<'a> TimeKeeper<'a> {
     }
 
     fn expired(&self) -> bool {
-        self.start.elapsed() >= self.duration
+        self.start.elapsed() >= self.duration || (self.cancelled)()
     }
 
     fn evaluate(&mut self, position: &Position) -> Value {
@@ -224,6 +231,7 @@ impl SearchContext<'_> {
     }
 }
 
+#[derive(Default)]
 pub struct SearchInfo {
     pub stats: SearchStats,
     pub iterations: Vec<Iteration>,
@@ -238,8 +246,8 @@ pub struct SearchInfo {
     /// Occupied transposition table slots in parts per thousand.
     pub hashfull: usize,
     pub value: Value,
-    /// Only the selected move is guaranteed to have a full principal variation.
-    /// Other scores may be upper bounds from zero-window searches.
+    ranked: Vec<usize>,
+    /// Scores outside the ranked variations may be upper bounds.
     pub root_moves: Vec<(Move, Value, Vec<Move>)>,
 }
 
@@ -254,9 +262,33 @@ impl Repetition {
 }
 
 pub fn search(position: &mut Position, time: f64) -> Option<SearchInfo> {
-    run(position, || {
-        Some(SearchContext::new(Duration::try_from_secs_f64(time).ok()?))
-    })
+    search_with_progress(position, Some(time), 1, || false, |_| {})
+}
+
+/// Publish up to multipv distinct lines after each fully completed depth.
+/// None removes the time limit. The depth limit and cancellation still apply.
+/// Final counters also include work interrupted by timeout or cancellation.
+pub fn search_with_progress(
+    position: &mut Position,
+    time: Option<f64>,
+    multipv: usize,
+    cancelled: impl Fn() -> bool,
+    report: impl FnMut(&SearchInfo),
+) -> Option<SearchInfo> {
+    run(
+        position,
+        multipv,
+        || {
+            let duration = match time {
+                Some(seconds) => Duration::try_from_secs_f64(seconds).ok()?,
+                None => Duration::MAX,
+            };
+            let mut context = SearchContext::new(duration);
+            context.timer.cancelled = &cancelled;
+            Some(context)
+        },
+        report,
+    )
 }
 
 /// Deterministic search for training. Returns None if no iteration completed.
@@ -265,7 +297,12 @@ pub fn search_nodes(
     nodes: u64,
     evaluator: &Evaluator,
 ) -> Option<SearchInfo> {
-    run(position, || Some(training_context(nodes, evaluator)))
+    run(
+        position,
+        1,
+        || Some(training_context(nodes, evaluator)),
+        |_| {},
+    )
 }
 
 fn training_context(nodes: u64, evaluator: &Evaluator) -> SearchContext<'_> {
@@ -308,59 +345,86 @@ pub fn search_candidates(
             cut_node: false,
             pv: &[],
         };
-        let mut best = Vec::with_capacity(k + 1);
-        let mut window = Window::FULL;
-        for m in moves.slice(0) {
-            // Index zero forces a full search within [kth best, +infinity].
-            let Some(score) =
-                node.search_root_move(position, &mut context, window, m.mv, 0, &mut Line::new())
-            else {
-                return completed;
-            };
-            if score > window.alpha {
-                best.push((m.mv, score));
-                best.sort_by_key(|&(_, v)| -v);
-                best.truncate(k);
-                if best.len() == k {
-                    window.alpha = best[k - 1].1;
-                }
-            }
-        }
-        for (index, &(mv, _)) in best.iter().enumerate() {
-            let rest = moves.slice_mut(index);
-            let pos = rest.iter().position(|m| m.mv == mv).unwrap();
-            rest[..=pos].rotate_right(1);
-        }
-        completed = best;
+        let Some((lines, ranked)) = search_top(&moves, position, &mut context, node, k) else {
+            break;
+        };
+        prioritize(&mut moves, &lines, &ranked);
+        completed = ranked
+            .into_iter()
+            .map(|i| (lines[i].0, lines[i].1))
+            .collect();
     }
     completed
 }
 
+fn prioritize(moves: &mut MoveList, lines: &RootLines, ranked: &[usize]) {
+    for (rank, &index) in ranked.iter().enumerate() {
+        let rest = moves.slice_mut(rank);
+        let pos = rest.iter().position(|m| m.mv == lines[index].0).unwrap();
+        rest[..=pos].rotate_right(1);
+    }
+}
+
+// A fail-low can tie the kth score but cannot displace a verified line.
+fn search_top(
+    moves: &MoveList,
+    position: &mut Position,
+    context: &mut SearchContext,
+    node: Node<'_>,
+    k: usize,
+) -> Option<(RootLines, Vec<usize>)> {
+    let mut lines = RootLines::with_capacity(moves.size);
+    let mut ranked: Vec<usize> = Vec::with_capacity(k + 1);
+    let mut window = Window::FULL;
+    for (i, m) in moves.slice(0).iter().enumerate() {
+        if context.timer.expired() {
+            return None;
+        }
+        let mut line = Line::new();
+        let score = node.search_root_move(position, context, window, m.mv, 0, &mut line)?;
+        lines.push((m.mv, score, line));
+        if score > window.alpha {
+            let rank = ranked.partition_point(|&j| lines[j].1 >= score);
+            ranked.insert(rank, i);
+            ranked.truncate(k);
+            if ranked.len() == k {
+                window.alpha = lines[ranked[k - 1]].1;
+            }
+        }
+    }
+    Some((lines, ranked))
+}
+
 fn run<'a>(
     position: &mut Position,
+    multipv: usize,
     start: impl FnOnce() -> Option<SearchContext<'a>>,
+    mut report: impl FnMut(&SearchInfo),
 ) -> Option<SearchInfo> {
-    if position.repetition().is_some() {
+    if multipv == 0 || position.repetition().is_some() {
         return None;
     }
-    // All wins score VALUE_WIN. Restrict the root to a proven immediate
-    // mate so a longer win cannot tie it or consume the node budget.
+    // All wins score VALUE_WIN. Search a proven mate first to win ties,
+    // and skip the other moves if only one variation was requested.
     let mate = position.mate_in_one();
     let mut moves = MoveList::new();
-    if let Some(mv) = mate {
+    if let Some(mv) = mate.filter(|_| multipv == 1) {
         moves.push(mv);
     } else {
         moves.generate(position, GenType::Legal);
         if moves.size == 0 {
             return None;
         }
+        if let Some(mv) = mate {
+            let first = moves.slice(0).iter().position(|m| m.mv == mv)?;
+            moves.slice_mut(0)[..=first].rotate_right(1);
+        }
     }
+    let k = multipv.min(moves.size);
     // Keep move generation and table construction outside the thinking time.
     let mut context = start()?;
     let mut pv = Vec::new();
-    let mut result = None;
-    let mut iterations = Vec::new();
-    let mut previous = 0;
+    let mut info = SearchInfo::default();
     for depth in 1..=MAX_MOVE {
         let start_nodes = context.timer.nodes;
         context.timer.seldepth = 0;
@@ -370,50 +434,59 @@ fn run<'a>(
             cut_node: false,
             pv: &pv,
         };
-        let Some((lines, index)) = search_iteration(&moves, position, &mut context, node, previous)
-        else {
+        let iteration = if k == 1 {
+            search_iteration(&moves, position, &mut context, node, info.value)
+                .map(|(lines, index)| (lines, vec![index]))
+        } else {
+            search_top(&moves, position, &mut context, node, k)
+        };
+        let Some((lines, ranked)) = iteration else {
             break;
         };
         if context.timer.expired() {
             break;
         }
 
-        iterations.push(Iteration {
+        info.iterations.push(Iteration {
             depth,
             nodes: context.timer.nodes - start_nodes,
             cumulative_nodes: context.timer.nodes,
             seldepth: context.timer.seldepth,
         });
-        let best = &lines[index];
-        previous = best.1;
-        moves.slice_mut(0)[..=index].rotate_right(1);
+        prioritize(&mut moves, &lines, &ranked);
+        let best = &lines[ranked[0]];
         pv.clear();
         pv.push(best.0);
         pv.extend_from_slice(best.2.as_slice());
-        result = Some((depth, context.timer.seldepth, best.0, best.1, lines));
-        if mate.is_some() {
+        info.depth = depth;
+        info.seldepth = context.timer.seldepth;
+        info.mv = best.0;
+        info.value = best.1;
+        info.ranked = ranked;
+        info.root_moves.clear();
+        info.root_moves.extend(
+            lines
+                .into_iter()
+                .map(|(mv, score, line)| (mv, score, line.as_slice().to_vec())),
+        );
+        info.update_counters(&context);
+        report(&info);
+        if mate.is_some() && k == 1 {
             break;
         }
     }
-    let (depth, seldepth, mv, value, lines) = result?;
-    let elapsed = context.timer.start.elapsed();
-    let nodes = context.timer.nodes;
-    Some(SearchInfo {
-        stats: context.timer.stats,
-        iterations,
-        mv,
-        depth,
-        seldepth,
-        nodes,
-        nps: (nodes as f64 / elapsed.as_secs_f64()) as u64,
-        elapsed,
-        hashfull: context.table.hashfull(),
-        value,
-        root_moves: lines
-            .into_iter()
-            .map(|(mv, score, line)| (mv, score, line.as_slice().to_vec()))
-            .collect(),
-    })
+    info.update_counters(&context);
+    (info.depth > 0).then_some(info)
+}
+
+impl SearchInfo {
+    fn update_counters(&mut self, context: &SearchContext) {
+        self.stats = context.timer.stats;
+        self.elapsed = context.timer.start.elapsed();
+        self.nodes = context.timer.nodes;
+        self.nps = (self.nodes as f64 / self.elapsed.as_secs_f64()) as u64;
+        self.hashfull = context.table.hashfull();
+    }
 }
 
 const MAX_MOVE: usize = 64;
@@ -1378,6 +1451,67 @@ mod tests {
         assert_eq!(first, HYBRID.evaluate(&before));
         assert_eq!(second, HYBRID.evaluate(&after));
         assert!(second > first);
+    }
+
+    #[test]
+    fn multipv_reports_complete_legal_lines_and_keeps_the_last_depth_on_timeout() {
+        let mut p: Position = START.parse().unwrap();
+        let original = p.clone();
+        let mut completed = Vec::new();
+        let result = run(
+            &mut p,
+            4,
+            || Some(training_context(5000, &DEFAULT)),
+            |info| {
+                assert_eq!(info.depth, completed.len() + 1);
+                let lines: Vec<_> = info.variations().cloned().collect();
+                assert_eq!(lines.len(), 4);
+                assert_eq!((lines[0].0, lines[0].1), (info.mv, info.value));
+                assert!(lines.windows(2).all(|pair| pair[0].1 >= pair[1].1));
+                for (i, (mv, _, replies)) in lines.iter().enumerate() {
+                    assert!(lines[..i].iter().all(|other| other.0 != *mv));
+                    let mut replay = original.clone();
+                    for &m in std::iter::once(mv).chain(replies) {
+                        assert!(replay.playable_moves().contains(&m));
+                        replay.do_move(m, None);
+                    }
+                    if info.depth == 2 {
+                        assert_eq!(replies.len(), 1);
+                    }
+                }
+                completed.push(lines);
+            },
+        )
+        .unwrap();
+        assert!(completed.len() >= 2);
+        assert_eq!(result.depth, completed.len());
+        assert_eq!(
+            result.variations().cloned().collect::<Vec<_>>(),
+            completed.pop().unwrap()
+        );
+        assert!(result.nodes > result.iterations.last().unwrap().cumulative_nodes);
+        // Captures can reorder pieces of the same type when undone.
+        assert_eq!(p.to_string(), START);
+        assert_eq!(p.table_keys(), original.table_keys());
+        assert!(p.states == original.states);
+        assert_eq!(p.effects, original.effects);
+        assert_eq!(p.boards, original.boards);
+        assert_eq!(p.piece_count, original.piece_count);
+    }
+
+    #[test]
+    fn multipv_caps_the_count_and_prioritizes_mate() {
+        let mut p: Position = "k7/3N4/1K6/3N4/8/8/8/8 b - 0 0".parse().unwrap();
+        let mate = p.mate_in_one().unwrap();
+        let count = p.playable_moves().len();
+        let stop = std::cell::Cell::new(false);
+        let info =
+            search_with_progress(&mut p, None, usize::MAX, || stop.get(), |_| stop.set(true))
+                .unwrap();
+        assert_eq!(info.depth, 1);
+        assert_eq!(info.mv, mate);
+        assert_eq!(info.value, VALUE_WIN);
+        assert_eq!(info.variations().count(), count);
     }
 
     #[test]

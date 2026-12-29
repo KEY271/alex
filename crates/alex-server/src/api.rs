@@ -1,23 +1,37 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, Weak,
+    },
+};
 
 use alex::{
     eval::HYBRID,
     position::{Position, Repetition, INITIAL},
-    search::search,
+    search::{search_with_progress, SearchInfo},
     types::{move_to_mfen, Move, Side, Value},
 };
 use axum::{
+    body::Body,
     extract::{rejection::JsonRejection, State},
     http::StatusCode,
+    response::IntoResponse,
     Json,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 
 type Shared = Arc<Mutex<Game>>;
 type Error = (StatusCode, &'static str);
 type Reply = Result<Json<Snapshot>, Error>;
 
+pub const SEARCH_ID: axum::http::HeaderName = axum::http::HeaderName::from_static("x-search-id");
+static NEXT_SEARCH: AtomicU64 = AtomicU64::new(1);
+
 pub struct Game {
+    // Removing a token stops just that search. Replacing the game drops them all.
+    searches: HashMap<u64, Arc<()>>,
     position: Position,
     startpos: String,
     moves: Vec<(Move, Side)>,
@@ -59,6 +73,7 @@ impl Default for Game {
 impl Game {
     fn new(startpos: String, position: Position, revision: u64) -> Self {
         Self {
+            searches: HashMap::new(),
             evaluations: vec![Evaluation::new(&position)],
             position,
             startpos,
@@ -128,6 +143,7 @@ impl Game {
 
     fn play(&mut self, name: &str) -> Reply {
         self.append(name)?;
+        self.searches.clear();
         self.revision += 1;
         Ok(self.snapshot())
     }
@@ -162,6 +178,7 @@ impl Game {
             self.current -= 1;
             self.position.undo_move(self.moves[self.current].0);
         }
+        self.searches.clear();
         self.revision += 1;
         Ok(self.snapshot())
     }
@@ -275,13 +292,23 @@ pub async fn post_current(State(state): State<Shared>, Json(c): Json<Current>) -
 
 #[derive(Deserialize)]
 pub struct Go {
-    time: f64,
+    multipv: Option<usize>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    time: Option<f64>,
     revision: Option<u64>,
     mfen: Option<String>,
 }
 
 #[derive(Serialize)]
+struct Variation {
+    mfen: String,
+    value: Value,
+    pv: Vec<String>,
+}
+
+#[derive(Serialize, Default)]
 pub struct Bestmove {
+    variations: Vec<Variation>,
     rates: alex::search::SearchRates,
     stats: alex::search::SearchStats,
     iterations: Vec<alex::search::Iteration>,
@@ -297,19 +324,87 @@ pub struct Bestmove {
     pv: Vec<String>,
 }
 
-pub async fn post_bestmove(
-    State(state): State<Shared>,
-    Json(go): Json<Go>,
-) -> Result<Json<Bestmove>, Error> {
-    if !(0.1..=100.0).contains(&go.time) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "考慮時間は 0.1〜100 秒で指定してください。",
-        ));
+impl Bestmove {
+    fn from_search(info: Option<&SearchInfo>, side: Side) -> Self {
+        let Some(info) = info else {
+            return Self {
+                mfen: "resign".into(),
+                ..Self::default()
+            };
+        };
+        let variations: Vec<_> = info
+            .variations()
+            .map(|(mv, value, line)| {
+                let mut turn = side;
+                let pv = line
+                    .iter()
+                    .map(|&reply| {
+                        turn = !turn;
+                        move_to_mfen(reply, turn)
+                    })
+                    .collect();
+                Variation {
+                    mfen: move_to_mfen(*mv, side),
+                    value: *value,
+                    pv,
+                }
+            })
+            .collect();
+        Self {
+            mfen: variations[0].mfen.clone(),
+            pv: variations[0].pv.clone(),
+            variations,
+            value: info.value,
+            rates: info.rates(),
+            stats: info.stats,
+            iterations: info.iterations.clone(),
+            depth: info.depth,
+            seldepth: info.seldepth,
+            nodes: info.nodes,
+            nps: info.nps,
+            elapsed_ms: info.elapsed.as_millis() as u64,
+            hashfull: info.hashfull,
+            root_moves: info
+                .root_moves
+                .iter()
+                .map(|&(mv, value, _)| (move_to_mfen(mv, side), value))
+                .collect(),
+        }
     }
-    let record_search = go.mfen.is_none();
-    let (mut position, revision) = {
-        let game = state.lock().unwrap();
+}
+
+struct Analysis {
+    state: Shared,
+    position: Position,
+    revision: u64,
+    record_search: bool,
+    id: u64,
+    token: Weak<()>,
+    time: Option<f64>,
+    multipv: usize,
+}
+
+impl Analysis {
+    fn prepare(state: Shared, go: Go) -> Result<Self, Error> {
+        let multipv = go.multipv.unwrap_or(1);
+        if multipv == 0 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "読み筋の本数は正の整数で指定してください。",
+            ));
+        }
+        if go
+            .time
+            .is_some_and(|t| t < 0.1 || std::time::Duration::try_from_secs_f64(t).is_err())
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "時間の上限は 0.1 秒以上で指定してください。",
+            ));
+        }
+        let record_search = go.mfen.is_none();
+        let mut game = state.lock().unwrap();
+        let revision = game.revision;
         game.check_revision(go.revision)?;
         let position = match go.mfen {
             Some(s) => s
@@ -317,62 +412,124 @@ pub async fn post_bestmove(
                 .map_err(|_| (StatusCode::BAD_REQUEST, "局面が不正です。"))?,
             None => game.position.clone(),
         };
-        (position, game.revision)
-    };
-    if position.repetition().is_some() {
-        return Err((StatusCode::BAD_REQUEST, "千日手で終局しています。"));
-    }
-    let side = position.side;
-    let info = tokio::task::spawn_blocking(move || search(&mut position, go.time))
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "探索に失敗しました。"))?;
-    {
-        let mut game = state.lock().unwrap();
-        game.check_revision(Some(revision))?;
-        if let (true, Some(result)) = (record_search, &info) {
-            let current = game.current;
-            game.evaluations[current].search_value = Some(black_score(side, result.value));
+        if position.repetition().is_some() {
+            return Err((StatusCode::BAD_REQUEST, "千日手で終局しています。"));
         }
+        let token = Arc::new(());
+        let id = NEXT_SEARCH.fetch_add(1, Ordering::Relaxed);
+        let weak = Arc::downgrade(&token);
+        game.searches.insert(id, token);
+        drop(game);
+        Ok(Self {
+            id,
+            token: weak,
+            state,
+            position,
+            revision,
+            record_search,
+            time: go.time,
+            multipv,
+        })
     }
-    let mut best = Bestmove {
-        rates: Default::default(),
-        stats: Default::default(),
-        iterations: vec![],
-        mfen: "resign".into(),
-        depth: 0,
-        seldepth: 0,
-        nodes: 0,
-        nps: 0,
-        elapsed_ms: 0,
-        hashfull: 0,
-        value: 0,
-        root_moves: vec![],
-        pv: vec![],
-    };
-    if let Some(info) = info {
-        best.mfen = move_to_mfen(info.mv, side);
-        best.rates = info.rates();
-        best.stats = info.stats;
-        best.iterations = info.iterations;
-        best.depth = info.depth;
-        best.seldepth = info.seldepth;
-        best.nodes = info.nodes;
-        best.nps = info.nps;
-        best.elapsed_ms = info.elapsed.as_millis() as u64;
-        best.hashfull = info.hashfull;
-        best.value = info.value;
-        for (mv, value, line) in info.root_moves {
-            best.root_moves.push((move_to_mfen(mv, side), value));
-            if mv == info.mv {
-                let mut turn = !side;
-                for reply in line {
-                    best.pv.push(move_to_mfen(reply, turn));
-                    turn = !turn;
+
+    fn run(mut self, stream: Option<&mpsc::UnboundedSender<Event>>) -> Result<Bestmove, Error> {
+        let side = self.position.side;
+        let disconnected = || stream.is_some_and(|tx| tx.is_closed());
+        let info = search_with_progress(
+            &mut self.position,
+            self.time,
+            self.multipv,
+            || disconnected() || self.token.strong_count() == 0,
+            |info| {
+                if let Some(tx) = stream {
+                    let _ = tx.send(Event::Info(Bestmove::from_search(Some(info), side)));
                 }
+            },
+        );
+        let mut game = self.state.lock().unwrap();
+        game.searches.remove(&self.id);
+        game.check_revision(Some(self.revision))?;
+        if self.record_search && !disconnected() {
+            if let Some(result) = &info {
+                let current = game.current;
+                game.evaluations[current].search_value = Some(black_score(side, result.value));
             }
         }
+        drop(game);
+        Ok(Bestmove::from_search(info.as_ref(), side))
     }
-    Ok(Json(best))
+}
+
+pub async fn post_bestmove(
+    State(state): State<Shared>,
+    Json(go): Json<Go>,
+) -> Result<Json<Bestmove>, Error> {
+    if go.time.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "上限なしの検討には配信用 API を使ってください。",
+        ));
+    }
+    let analysis = Analysis::prepare(state, go)?;
+    tokio::task::spawn_blocking(move || analysis.run(None))
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "探索に失敗しました。"))?
+        .map(Json)
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "lowercase")]
+enum Event {
+    Info(Bestmove),
+    Bestmove(Bestmove),
+    Error { status: u16, message: &'static str },
+}
+
+#[derive(Deserialize)]
+pub struct Stop {
+    id: u64,
+}
+
+pub async fn post_stop(State(state): State<Shared>, Json(stop): Json<Stop>) -> Json<bool> {
+    Json(state.lock().unwrap().searches.remove(&stop.id).is_some())
+}
+
+pub async fn post_stream(
+    State(state): State<Shared>,
+    Json(go): Json<Go>,
+) -> Result<impl IntoResponse, Error> {
+    let analysis = Analysis::prepare(state, go)?;
+    let id = analysis.id.to_string();
+    // At most one event per depth plus the final result. Never block the search on I/O.
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::task::spawn_blocking(move || {
+        let event = match analysis.run(Some(&tx)) {
+            Ok(best) => Event::Bestmove(best),
+            Err((status, message)) => Event::Error {
+                status: status.as_u16(),
+                message,
+            },
+        };
+        let _ = tx.send(event);
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        let event = rx.recv().await?;
+        let line = serde_json::to_string(&event).map(|mut json| {
+            json.push('\n');
+            json
+        });
+        Some((line, rx))
+    });
+    Ok((
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/x-ndjson".to_owned(),
+            ),
+            (SEARCH_ID, id),
+        ],
+        Body::from_stream(stream),
+    ))
 }
 
 #[cfg(test)]
@@ -512,7 +669,8 @@ mod tests {
             post_bestmove(
                 State(state.clone()),
                 Json(Go {
-                    time: 0.3,
+                    multipv: None,
+                    time: Some(0.3),
                     revision: Some(first.revision),
                     mfen,
                 }),
@@ -539,10 +697,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unlimited_stream_can_be_stopped_without_affecting_other_searches() {
+        use futures_util::StreamExt;
+        let state = Arc::new(Mutex::new(Game::default()));
+        assert!(serde_json::from_str::<Go>("{}").is_err());
+        let go = || serde_json::from_str::<Go>(r#"{"time":null,"multipv":2}"#).unwrap();
+        assert!(matches!(
+            post_bestmove(State(state.clone()), Json(go())).await,
+            Err((StatusCode::BAD_REQUEST, _))
+        ));
+        let other = Analysis::prepare(state.clone(), go()).unwrap();
+        let response = post_stream(State(state.clone()), Json(go()))
+            .await
+            .unwrap()
+            .into_response();
+        let id = response.headers()[SEARCH_ID]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut stream = response.into_body().into_data_stream();
+        let first: serde_json::Value =
+            serde_json::from_slice(&stream.next().await.unwrap().unwrap()).unwrap();
+        assert_eq!(first["type"], "info");
+        assert!(state.lock().unwrap().evaluations[0].search_value.is_none());
+        assert!(post_stop(State(state.clone()), Json(Stop { id })).await.0);
+        let mut last = first;
+        while let Some(chunk) = stream.next().await {
+            last = serde_json::from_slice(&chunk.unwrap()).unwrap();
+        }
+        assert_eq!(last["type"], "bestmove");
+        assert_eq!(last["data"]["variations"].as_array().unwrap().len(), 2);
+        assert!(state.lock().unwrap().evaluations[0].search_value.is_some());
+        assert!(other.token.upgrade().is_some());
+        let _ = state.lock().unwrap().play("B1A3").unwrap();
+        assert!(other.token.upgrade().is_none());
+        assert!(matches!(other.run(None), Err((StatusCode::CONFLICT, _))));
+    }
+
+    #[tokio::test]
+    async fn stream_publishes_ranked_depths_then_one_final_result() {
+        let state = Arc::new(Mutex::new(Game::default()));
+        let go = Go {
+            time: Some(0.3),
+            revision: Some(0),
+            mfen: None,
+            multipv: Some(3),
+        };
+        let response = post_stream(State(state.clone()), Json(go))
+            .await
+            .unwrap()
+            .into_response();
+        assert_eq!(response.headers()["content-type"], "application/x-ndjson");
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 22)
+            .await
+            .unwrap();
+        let mut events: Vec<serde_json::Value> = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let last = events.pop().unwrap();
+        assert_eq!(last["type"], "bestmove");
+        assert!(!events.is_empty());
+        for (i, event) in events.iter().enumerate() {
+            assert_eq!(event["type"], "info");
+            let data = &event["data"];
+            assert_eq!(data["depth"], i + 1);
+            let lines = data["variations"].as_array().unwrap();
+            assert_eq!(lines.len(), 3);
+            for key in ["mfen", "value", "pv"] {
+                assert_eq!(lines[0][key], data[key]);
+            }
+        }
+        let best = &last["data"];
+        assert_eq!(
+            best["variations"],
+            events.last().unwrap()["data"]["variations"]
+        );
+        let game = state.lock().unwrap();
+        assert_eq!(game.current, 0);
+        assert_eq!(
+            game.evaluations[0].search_value.unwrap(),
+            best["value"].as_i64().unwrap() as Value
+        );
+    }
+
+    #[test]
+    fn invalid_count_and_cancelled_stream_do_not_update_the_record() {
+        let state = Arc::new(Mutex::new(Game::default()));
+        let go = |multipv| Go {
+            time: Some(1.0),
+            revision: None,
+            mfen: None,
+            multipv: Some(multipv),
+        };
+        assert!(matches!(
+            Analysis::prepare(state.clone(), go(0)),
+            Err((StatusCode::BAD_REQUEST, _))
+        ));
+        let job = Analysis::prepare(state.clone(), go(2)).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        drop(rx);
+        assert_eq!(job.run(Some(&tx)).unwrap().depth, 0);
+        assert_eq!(state.lock().unwrap().evaluations[0].search_value, None);
+    }
+
+    #[tokio::test]
     async fn analysis_does_not_change_the_record() {
         let state = Arc::new(Mutex::new(Game::default()));
         let go = Go {
-            time: 1.0,
+            multipv: None,
+            time: Some(1.0),
             revision: Some(0),
             mfen: None,
         };
@@ -552,6 +818,7 @@ mod tests {
         assert_eq!(game.revision, 0);
         assert!(game.moves.is_empty());
         assert!(result.depth > 0);
+        assert_eq!(result.variations.len(), 1);
         assert!(result.seldepth >= result.depth);
         assert!(result.nodes > 0 && result.nps > 0);
         assert!(result.elapsed_ms > 0 && result.hashfull <= 1000);

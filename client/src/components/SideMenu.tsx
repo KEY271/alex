@@ -5,7 +5,8 @@ import { moveName } from "../utils/game";
 type Props = {
     game: Game;
     seek: (n: number) => void;
-    valid: boolean;
+    busy: boolean;
+    analyzing: boolean;
     playing: boolean;
     reset: () => void;
     analyze: () => void;
@@ -83,18 +84,25 @@ function Record({ game, seek }: Pick<Props, "game" | "seek">) {
     );
 }
 
-export default function SideMenu({ game, seek, valid, playing, reset, analyze }: Props) {
-    const canSearch = valid && game.legal.some((m) => m !== "D");
+export default function SideMenu({ game, seek, busy, analyzing, playing, reset, analyze }: Props) {
+    const canSearch = !busy && game.legal.some((m) => m !== "D");
     const button =
         "h-12 w-24 border border-black bg-gray-200 p-2 enabled:hover:bg-[lightsalmon] disabled:text-gray-400";
     return (
         <aside className="flex h-full gap-2 px-2 max-[800px]:h-52 max-[800px]:px-0">
             <fieldset disabled={playing} className="flex flex-col gap-2">
-                <button className={button} onClick={reset}>
+                <button className={button} disabled={busy} onClick={reset}>
                     リセット
                 </button>
-                <button className={button} title="局面を進めずに解析" disabled={!canSearch} onClick={analyze}>
-                    解析する
+                <button
+                    className={
+                        analyzing
+                            ? "h-12 w-24 border border-red-800 bg-red-700 p-2 text-white hover:bg-red-800"
+                            : button
+                    }
+                    disabled={!analyzing && !canSearch}
+                    onClick={analyze}>
+                    {analyzing ? "検討中止" : "検討"}
                 </button>
                 {game.repetition ? (
                     <span className="w-24" role="status">
@@ -107,7 +115,7 @@ export default function SideMenu({ game, seek, valid, playing, reset, analyze }:
                     </>
                 )}
             </fieldset>
-            <fieldset disabled={playing} className="flex min-h-0">
+            <fieldset disabled={playing || busy} className="flex min-h-0">
                 <Record game={game} seek={seek} />
             </fieldset>
         </aside>

@@ -20,7 +20,11 @@ go 5 stats
 
 ## 探索結果の読み方
 
-`go 5 stats` は 5 秒間探索し、`info stats` に JSON で統計を出力します。[解析 API](architecture.md) でも同じ統計を取得できます。
+CLI で `go 5 multipv 3` と入力すると、深さが 1 段階完了するたびに上位 3 本までを 1 本ずつ `info` で出力します。`multipv` は 1 から始まる順位、`score cp` は手番側の評価値、`pv` は初手を含む手順です。最後に `bestmove` を返します。1 本だけの途中経過には `go 5 multipv 1`、統計も取得する場合は `go 5 multipv 3 stats` を使います。
+
+時間は上限です。`go infinite multipv 3` で時間の上限なしに探索し、`stop` で切り上げて最後に完了した深さの最善手を取得できます。深さ 1 の完了前に中止した場合は `bestmove none` が返ります。秒数を指定した探索でも `stop` を使えます。上限なしの場合は次のコマンドの入力時や標準入力の終了時にも探索を切り上げます。
+
+`go 5 stats` は 最大 5 秒間探索し、`info stats` に JSON で統計を出力します。[検討 API](architecture.md) でも同じ統計を取得できます。
 
 | 項目 | 意味 |
 |---|---|
