@@ -93,6 +93,7 @@ pub(super) struct Model {
     width: usize,
     rows: Vec<i16>,
     royal: Vec<[i16; 32]>,
+    threats: Vec<[i16; 64]>,
     bias: [i32; FT],
     first: Dense<32>,
     second: Dense<32>,
@@ -104,11 +105,15 @@ impl Model {
         let mut r = Cursor::new(data);
         let stage = u32::from_le_bytes(bytes(&mut r)?);
         let scale = f32::from_le_bytes(bytes(&mut r)?);
-        if stage > 3 || !(0.0..=1e6).contains(&scale) || scale == 0.0 {
+        if stage > 4 || !(0.0..=1e6).contains(&scale) || scale == 0.0 {
             return Err("Invalid NNUE2 header");
         }
         let count = if stage >= 2 { CROWN_ROWS } else { INPUTS };
-        let width = if stage >= 3 { 448 } else { FT };
+        let width = match stage {
+            4 => 384,
+            3 => 448,
+            _ => FT,
+        };
         let rows = (0..count * width)
             .map(|_| Ok(i16::from_le_bytes(bytes(&mut r)?)))
             .collect::<Result<Vec<_>>>()?;
@@ -126,7 +131,18 @@ impl Model {
                 royal.push(row);
             }
         }
+        let mut threats = Vec::new();
+        if stage == 4 {
+            for _ in 0..geometry::THREAT_ROWS {
+                let mut row = [0; 64];
+                for w in &mut row {
+                    *w = i16::from_le_bytes(bytes(&mut r)?);
+                }
+                threats.push(row);
+            }
+        }
         let net = Self {
+            threats,
             stage,
             scale,
             width,
@@ -229,9 +245,19 @@ impl Accumulator<'_> {
             }
             *active = next;
             if self.net.stage >= 3 {
-                let extra = geometry::encode(indices)?;
+                let extra = geometry::encode(indices, self.net.stage == 4)?;
                 let local = &mut sum[self.net.width..];
                 local.fill(0);
+                if self.net.stage == 4 {
+                    for &index in &extra[20..] {
+                        let Some(row) = self.net.threats.get(index as usize) else {
+                            break;
+                        };
+                        for (v, &w) in local[64..].iter_mut().zip(row) {
+                            *v += i32::from(w);
+                        }
+                    }
+                }
                 for (dst, group) in local.chunks_exact_mut(32).zip(extra[..20].chunks_exact(10)) {
                     for &i in group {
                         if let Some(row) = self.net.royal.get(i as usize) {
@@ -251,7 +277,10 @@ impl Accumulator<'_> {
             for (src, dst) in input.chunks_exact(FT).zip(paired.chunks_exact_mut(FT / 2)) {
                 let width = self.net.width;
                 pair(&src[..width], &mut dst[..width / 2]);
-                for (a, b) in src[width..]
+                if self.net.stage == 4 {
+                    pair(&src[448..], &mut dst[224..]);
+                }
+                for (a, b) in src[width..(width + 64).min(FT)]
                     .chunks_exact(32)
                     .zip(dst[width / 2..].chunks_exact_mut(16))
                 {

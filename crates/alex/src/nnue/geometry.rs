@@ -7,7 +7,12 @@ use crate::{
 use num_traits::FromPrimitive;
 
 pub const ROYAL_ROWS: usize = 576 + 8 + 3;
-pub const SLOTS: usize = 20;
+// 400 attack pairs, 2 colors x 3 loads x 8 directions x 21 targets
+// x 3 ranges, 12 return types and 6 supply/drop flags.
+pub const THREAT_ROWS: usize = 400 + 2 * 3 * 8 * 21 * 3 + 12 + 6;
+// At most 32 mobile pieces with 8 attacks each, four archers with
+// 8 rays, 8 returns and one supply each, and two drop flags.
+pub const SLOTS: usize = 20 + 328;
 const EMPTY: usize = 20;
 
 fn squares(mut bits: u64) -> impl Iterator<Item = usize> {
@@ -35,7 +40,7 @@ fn attacks(kind: usize, sq: usize, occ: u64) -> u64 {
 
 /// Each royal has eight local cells, a status and an attack count. The final
 /// embedding index denotes padding, including the cells of a captured royal.
-pub fn encode(indices: &[usize]) -> Result<[u16; SLOTS], &'static str> {
+pub fn encode(indices: &[usize], threats: bool) -> Result<[u16; SLOTS], &'static str> {
     let crown = indices
         .iter()
         .find(|&&i| (1344..1408).contains(&i))
@@ -50,7 +55,7 @@ pub fn encode(indices: &[usize]) -> Result<[u16; SLOTS], &'static str> {
         if i >= 1280 {
             continue;
         }
-        let sq = i % 64 ^ flip;
+        let sq = (i % 64) ^ flip;
         let kind = i / 64;
         if board[sq] != EMPTY {
             return Err("Duplicate occupied square");
@@ -61,14 +66,61 @@ pub fn encode(indices: &[usize]) -> Result<[u16; SLOTS], &'static str> {
             royals[kind - 2] = Some(sq);
         }
     }
+    let mut out = [THREAT_ROWS as u16; SLOTS];
+    out[..20].fill(ROYAL_ROWS as u16);
+    let mut slots = out[20..].iter_mut();
+    let mut push = |index: usize| -> Result<(), &'static str> {
+        *slots.next().ok_or("Too many threats")? = index as u16;
+        Ok(())
+    };
     let mut effects = [[0usize; 64]; 2];
     for sq in squares(occ) {
         let kind = board[sq];
-        for dst in squares(attacks(kind, sq, occ)) {
-            effects[kind / 10][dst] += 1;
+        let side = kind / 10;
+        let targets = attacks(kind, sq, occ);
+        for dst in squares(targets) {
+            effects[side][dst] += 1;
+        }
+        if !threats {
+            continue;
+        }
+        for dst in squares(targets & occ) {
+            push(kind * 20 + board[dst])?;
+        }
+        if kind % 10 < 7 {
+            continue;
+        }
+        let load = kind % 10 - 7;
+        let arrow = indices.contains(&(1304 + side * 32));
+        if arrow && load < 2 {
+            push(3436 + side * 2 + load)?;
+        }
+        // A clear line is needed for both shooting and returning a loose arrow.
+        let rays = KG_BITBOARD.arrow_attacks(occ, Square::from_usize(sq).unwrap());
+        for dst in squares(rays & occ) {
+            let dx = (dst % 8) as i32 - (sq % 8) as i32;
+            let dy = (dst / 8) as i32 - (sq / 8) as i32;
+            let dir = (dy.signum() + 1) * 3 + dx.signum() + 1;
+            let dir = (dir - i32::from(dir > 4)) as usize;
+            let range = match dx.abs().max(dy.abs()) {
+                1 => 0,
+                2 | 3 => 1,
+                _ => 2,
+            };
+            let target = board[dst];
+            push(400 + (((side * 3 + load) * 8 + dir) * 21 + target) * 3 + range)?;
+            if load < 2 && target == side * 10 + 6 {
+                push(3424 + (side * 2 + load) * 3 + range)?;
+            }
         }
     }
-    let mut out = [ROYAL_ROWS as u16; SLOTS];
+    if threats {
+        for side in 0..2 {
+            if indices.contains(&(1304 + side * 32)) && indices.contains(&(1308 + side * 32)) {
+                push(3440 + side)?;
+            }
+        }
+    }
     for (r, location) in royals.into_iter().enumerate() {
         let base = r * 10;
         out[base + 8] = (576 + r * 4 + 3) as u16;
@@ -117,4 +169,59 @@ pub fn encode(indices: &[usize]) -> Result<[u16; SLOTS], &'static str> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn succession_and_blocked_attacks() {
+        // Black king on A1, prince on B1, white heavy infantry on A3.
+        let mut v = vec![128, 193, 11 * 64 + 16, 1344, 1472];
+        let a = encode(&v, true).unwrap();
+        assert_eq!([a[8], a[9], a[18]], [576, 585, 581]);
+        assert!(a[20..].contains(&(11 * 20 + 2)));
+        v.push(8);
+        let b = encode(&v, true).unwrap();
+        assert_eq!(b[9], 584);
+        v[4] = 1474;
+        assert_eq!(encode(&v, false).unwrap()[18], 582);
+        v[4] = 1473;
+        v[3] = 1345;
+        let c = encode(&v, false).unwrap();
+        assert_eq!([c[8], c[18]], [577, 580]);
+        v.remove(0);
+        let d = encode(&v, false).unwrap();
+        assert_eq!(d[8], 579);
+        assert!(d[..8].iter().all(|&i| i == ROYAL_ROWS as u16));
+    }
+
+    #[test]
+    fn rays_returns_supply_and_reflection() {
+        let mut v = vec![128, 1344, 1472, 8 * 64 + 1, 6 * 64 + 25, 1304, 1308];
+        let a = encode(&v, true).unwrap();
+        assert!(a[20..].contains(&3428)); // Loaded archer, B1 to B4.
+        assert!(a[20..].contains(&3437));
+        assert!(a[20..].contains(&3440));
+        let flipped: Vec<_> = v
+            .iter()
+            .map(|&i| if i < 1280 || i == 1344 { i ^ 7 } else { i })
+            .collect();
+        assert_eq!(a, encode(&flipped, true).unwrap());
+        v.push(9);
+        assert!(!encode(&v, true).unwrap()[20..].contains(&3428));
+        v.pop();
+        v[3] = 9 * 64 + 1;
+        let b = encode(&v, true).unwrap();
+        assert!(!b[20..].iter().any(|i| (3424..3440).contains(i)));
+    }
+
+    #[test]
+    fn repeated_attack_features_preserve_multiplicity() {
+        // Two black infantry attack two white infantry.
+        let v = [128, 1344, 1472, 1, 2, 10 * 64 + 9, 10 * 64 + 10];
+        let a = encode(&v, true).unwrap();
+        assert_eq!(a[20..].iter().filter(|&&i| i == 10).count(), 2);
+    }
 }

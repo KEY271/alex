@@ -180,8 +180,8 @@ fn check(path: &str, reference: &str) -> Result<(), Box<dyn Error>> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
-    if args == ["geometry"] {
-        return geometry::convert();
+    if args == ["geometry"] || args == ["geometry", "threats"] {
+        return geometry::convert(args.len() == 2);
     }
     if args.len() == 3 && args[0] == "check" {
         return check(&args[1], &args[2]);
@@ -204,7 +204,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "alex-trainer selfplay|generate GAMES NODES SEED THREADS | ",
         "arena PAIRS NODES SEED THREADS MODEL [OPPONENT] | ",
         "label GAMES.jsonl NODES THREADS | check NETWORK REFERENCES.jsonl | ",
-        "extract GAMES.jsonl [WEIGHTS.json]"
+        "geometry [threats] | extract GAMES.jsonl [WEIGHTS.json]"
     );
     let candidate = match args.first().map(String::as_str) {
         Some("arena") if matches!(args.len(), 6 | 7) => Some(model(&args[5])?),

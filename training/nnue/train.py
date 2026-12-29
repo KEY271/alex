@@ -122,8 +122,8 @@ def train(args, dataset=None):
     train = torch.where(valid == 0)[0].to(device)
     val = torch.where(valid == 1)[0].to(device)
     test_result = torch.where((valid == 1) & (limit == 0))[0].to(device)
-    if args.arch == "royal":
-        x = prepare(x, args.trainer)
+    if args.arch in ("royal", "threats"):
+        x = prepare(x, args.trainer, args.arch == "threats")
     x = x.to(device)
     _, result, score, _, static, limit = stats.to(device)
     print(f"Device {device}, batch size {args.batch_size}", flush=True)

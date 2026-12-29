@@ -12,21 +12,27 @@ from torch.nn import functional as F
 FT = 512
 Q = 4096
 DENSE = 256 * 255
-STAGES = ["wide", "pair", "crown", "royal"]
+STAGES = ["wide", "pair", "crown", "royal", "threats"]
 ROYAL_ROWS = 587
+THREAT_ROWS = 3442
 CROWN_ROWS = 1478 + 8 * 1344 + 20 * 225
 
 
-def prepare(x, trainer):
+def prepare(x, trainer, threats):
     """Reuse Rust geometry for training on existing Stage 5 sparse records."""
     rows = []
+    command = [trainer, "geometry"] + (["threats"] if threats else [])
     for batch in x.split(16384):
         data = batch.numpy().astype("<u2").tobytes()
-        raw = subprocess.run([trainer, "geometry"], input=data, stdout=subprocess.PIPE,
+        raw = subprocess.run(command, input=data, stdout=subprocess.PIPE,
                              check=True).stdout
-        local = np.frombuffer(raw, dtype="<u2").reshape(len(batch), 2, 20)
+        local = np.frombuffer(raw, dtype="<u2").reshape(len(batch), 2, 348 if threats else 20)
+        if threats:
+            end = max(1, (local[..., 20:] != THREAT_ROWS).sum(-1).max())
+            local = local[..., :20 + end]
         rows.append(torch.cat([batch, torch.from_numpy(local.astype(np.int32))], -1))
-    return torch.cat(rows)
+    length = max(row.shape[-1] for row in rows)
+    return torch.cat([F.pad(row, (0, length - row.shape[-1]), value=THREAT_ROWS) for row in rows])
 
 
 def crown_features(x):
@@ -74,7 +80,9 @@ class IntegerNetwork(nn.Module):
     def __init__(self, stage):
         super().__init__()
         self.stage = STAGES.index(stage)
-        self.width = 448 if self.stage >= 3 else FT
+        self.width = {3: 448, 4: 384}.get(self.stage, FT)
+        if self.stage == 4:
+            self.threats = nn.Parameter(torch.randn(THREAT_ROWS, 64) * 0.01)
         if self.stage >= 3:
             self.royal = nn.Parameter(torch.randn(ROYAL_ROWS, 32) * 0.01)
         self.feature = nn.Parameter(torch.randn(CROWN_ROWS if self.stage >= 2 else 1478, self.width) * 0.01)
@@ -100,6 +108,7 @@ class IntegerNetwork(nn.Module):
 
     def forward(self, x):
         if self.stage >= 3:
+            threats = x[..., 60:].flatten(0, 1)
             local = x[..., 40:60].reshape(-1, 10)
             x = x[..., :40]
         if self.stage >= 2:
@@ -114,6 +123,10 @@ class IntegerNetwork(nn.Module):
                 table = F.pad(weight(self.royal, Q, 32767), (0, 0, 0, 1))
                 safety = F.embedding_bag(local, table, mode="sum", padding_idx=ROYAL_ROWS)
                 parts.append(pair(activation(safety.clamp(0, Q) * 255, Q)).reshape(-1, 32))
+            if self.stage == 4:
+                table = F.pad(weight(self.threats, Q, 32767), (0, 0, 0, 1))
+                attacks = F.embedding_bag(threats, table, mode="sum", padding_idx=THREAT_ROWS)
+                parts.append(pair(activation(attacks.clamp(0, Q) * 255, Q)))
             z = self.dense(0, torch.cat(parts, -1).reshape(-1, FT))
             a = nonlinear(z)
             b = nonlinear(self.dense(1, a))
@@ -137,6 +150,8 @@ class IntegerNetwork(nn.Module):
             write(weight(self.bias, Q, 32767), "<i2")
             if self.stage >= 3:
                 write(weight(self.royal, Q, 32767), "<i2")
+            if self.stage == 4:
+                write(weight(self.threats, Q, 32767), "<i2")
             for layer in self.layers:
                 write(weight(layer.weight.T, 256, 127), "i1")
                 write(weight(layer.bias, DENSE, 1 << 27), "<i4")

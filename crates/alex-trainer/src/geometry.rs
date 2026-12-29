@@ -2,7 +2,7 @@
 use alex::nnue::{geometry, INPUTS};
 use std::io::{self, BufWriter, Read, Write};
 
-pub fn convert() -> Result<(), Box<dyn std::error::Error>> {
+pub fn convert(threats: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut input = io::stdin().lock();
     let mut output = BufWriter::new(io::stdout().lock());
     let mut row = [0; 80];
@@ -14,7 +14,8 @@ pub fn convert() -> Result<(), Box<dyn std::error::Error>> {
         if view[..n].iter().any(|&i| i >= INPUTS) || view[n..].iter().any(|&i| i != INPUTS) {
             return Err("Malformed feature row".into());
         }
-        for i in geometry::encode(&view[..n])? {
+        let data = geometry::encode(&view[..n], threats)?;
+        for i in &data[..if threats { geometry::SLOTS } else { 20 }] {
             output.write_all(&i.to_le_bytes())?;
         }
     }
