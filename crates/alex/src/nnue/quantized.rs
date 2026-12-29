@@ -301,3 +301,102 @@ impl Accumulator<'_> {
         Ok(self.net.output.apply(&b)[0] as f32 / DENSE as f32 * self.net.scale)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        movegen::{GenType, MoveList},
+        nnue::features,
+        position::Position,
+    };
+    use rand::{Rng, SeedableRng};
+    use rand_xoshiro::Xoshiro256StarStar;
+
+    #[test]
+    fn fixed_point_boundaries_and_invalid_headers() {
+        assert_eq!(product(255, 255), 255);
+        assert_eq!(product(127, 1), 0);
+        assert_eq!(product(128, 1), 1);
+        assert_eq!(
+            [-1, 127, 128, DENSE, i32::MAX].map(activate),
+            [0, 0, 1, 255, 255]
+        );
+        for stage in 0u32..=5 {
+            let mut header = stage.to_le_bytes().to_vec();
+            header.extend_from_slice(&2804f32.to_le_bytes());
+            assert!(Model::load(&header).is_err());
+        }
+    }
+
+    #[test]
+    fn finny_refresh_undo_turn_change_and_mirror() {
+        let mut rng = Xoshiro256StarStar::seed_from_u64(99);
+        let mut model = Model {
+            stage: 4,
+            scale: 2804.,
+            width: 384,
+            rows: vec![0; 384 * CROWN_ROWS],
+            royal: vec![[42; 32]; geometry::ROYAL_ROWS],
+            threats: vec![[16; 64]; geometry::THREAT_ROWS],
+            bias: [1600; FT],
+            first: Dense {
+                weights: (0..512)
+                    .map(|_| std::array::from_fn(|_| rng.gen_range(-20..20)))
+                    .collect(),
+                bias: [0; 32],
+            },
+            second: Dense {
+                weights: vec![[1; 32]; 64],
+                bias: [0; 32],
+            },
+            output: Dense {
+                weights: vec![[1; 1]; 128],
+                bias: [0; 1],
+            },
+        };
+        for row in model.rows.chunks_exact_mut(384) {
+            for v in row.iter_mut().step_by(8) {
+                *v = rng.gen_range(-200..200);
+            }
+        }
+        let mut p: Position = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0"
+            .parse()
+            .unwrap();
+        let mut history = Vec::new();
+        let mut acc = model.accumulator();
+        let mut check = |p: &Position| {
+            let (mut a, mut b) = (vec![], vec![]);
+            features(p, |x, y| {
+                a.push(x);
+                b.push(y);
+            });
+            let score = acc.predict(p.side, &a, &b).unwrap();
+            assert_eq!(score, model.accumulator().predict(p.side, &a, &b).unwrap());
+            for i in a.iter_mut().chain(&mut b) {
+                if *i < 1280 || (1344..1472).contains(i) {
+                    *i ^= 7;
+                }
+            }
+            assert_eq!(score, model.accumulator().predict(p.side, &a, &b).unwrap());
+        };
+        check(&p);
+        for ply in 0..100 {
+            let mut list = MoveList::new();
+            list.generate(&p, GenType::Legal);
+            if list.size == 0 {
+                break;
+            }
+            let mv = list.at(rng.gen_range(0..list.size)).mv;
+            history.push(mv);
+            p.do_move(mv, None);
+            if ply % 3 != 0 {
+                check(&p);
+            }
+        }
+        for mv in history.into_iter().rev() {
+            p.undo_move(mv);
+            check(&p);
+        }
+    }
+}

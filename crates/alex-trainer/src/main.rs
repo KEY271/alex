@@ -164,7 +164,12 @@ fn check(path: &str, reference: &str) -> Result<(), Box<dyn Error>> {
     let mut count = 0;
     for row in fs::read_to_string(reference)?.lines() {
         let (us, them, score): (Vec<usize>, Vec<usize>, f32) = serde_json::from_str(row)?;
-        let diff = (accumulator.predict(&us, &them)? - score).abs();
+        let actual = accumulator.predict(&us, &them)?;
+        let fresh = net.accumulator().predict(&us, &them)?;
+        if (actual - fresh).abs() > 0.001 {
+            return Err(format!("Accumulator mismatch at row {count}").into());
+        }
+        let diff = (actual - score).abs();
         if !diff.is_finite() || diff > 0.05 {
             return Err(format!("NNUE mismatch at row {count}: {diff}").into());
         }

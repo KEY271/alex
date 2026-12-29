@@ -192,7 +192,7 @@ mod quantized;
 
 enum Model {
     Legacy(Box<Legacy>),
-    Integer(quantized::Model),
+    Integer(Box<quantized::Model>),
 }
 
 pub struct Network(Model);
@@ -200,7 +200,7 @@ pub struct Network(Model);
 impl Network {
     pub fn load(bytes: &[u8]) -> Result<Self, &'static str> {
         Ok(Self(if bytes.starts_with(b"ALXNNUE2") {
-            Model::Integer(quantized::Model::load(&bytes[8..])?)
+            Model::Integer(Box::new(quantized::Model::load(&bytes[8..])?))
         } else {
             Model::Legacy(Box::new(Legacy::load(bytes)?))
         }))
@@ -218,6 +218,8 @@ impl Network {
     }
 }
 
+// Search already boxes the accumulator. Keep the legacy fast path inline.
+#[allow(clippy::large_enum_variant)]
 enum State<'a> {
     Legacy(LegacyAccumulator<'a>),
     Integer(quantized::Accumulator<'a>),
