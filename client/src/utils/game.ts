@@ -150,4 +150,3 @@ export class Position {
 export const square = (i: number) => "ABCDEFGH"[i % 8] + (Math.floor(i / 8) + 1);
 export const squares = (move: string): string[] => move.match(/[A-H][1-8]/g) ?? [];
 export const sideName = (side: Side) => (side === Side.Black ? "先手" : "後手");
-export const moveName = (move: string) => (move === "D" ? "譲位" : move.replace(/D$/, " 譲位"));

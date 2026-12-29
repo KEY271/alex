@@ -12,6 +12,7 @@ use std::{
 use tower_http::{cors::CorsLayer, services::ServeDir};
 
 mod api;
+mod notation;
 
 #[tokio::main]
 async fn main() {

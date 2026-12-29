@@ -1,7 +1,12 @@
+type Notation = { text: string; description: string };
+type Outcome = "先手勝ち" | "後手勝ち" | "千日手" | null;
+
 export type Game = {
     mfen: string;
     startpos: string;
     moves: string[];
+    notation: Notation[];
+    outcome: Outcome;
     evaluations: { static_value: number; search_value: number | null }[];
     current: number;
     revision: number;
@@ -10,9 +15,10 @@ export type Game = {
     repetition: string | null;
 };
 
-type Variation = { mfen: string; value: number; pv: string[] };
+type SearchLine = { mfen: string; value: number; pv: string[] };
+type Variation = SearchLine & { notation: Notation[]; outcome: Outcome };
 
-export type Analysis = Variation & {
+export type Analysis = SearchLine & {
     variations: Variation[];
     depth: number;
     seldepth: number;

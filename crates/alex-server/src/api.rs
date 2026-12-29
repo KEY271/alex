@@ -1,3 +1,4 @@
+use crate::notation::{self, Notation};
 use std::{
     collections::HashMap,
     sync::{
@@ -29,12 +30,18 @@ type Reply = Result<Json<Snapshot>, Error>;
 pub const SEARCH_ID: axum::http::HeaderName = axum::http::HeaderName::from_static("x-search-id");
 static NEXT_SEARCH: AtomicU64 = AtomicU64::new(1);
 
+struct RecordedMove {
+    mv: Move,
+    mfen: String,
+    notation: Notation,
+}
+
 pub struct Game {
     // Removing a token stops just that search. Replacing the game drops them all.
     searches: HashMap<u64, Arc<()>>,
     position: Position,
     startpos: String,
-    moves: Vec<(Move, Side)>,
+    moves: Vec<RecordedMove>,
     evaluations: Vec<Evaluation>,
     current: usize,
     revision: u64,
@@ -89,6 +96,8 @@ pub struct Snapshot {
     mfen: String,
     startpos: String,
     moves: Vec<String>,
+    notation: Vec<Notation>,
+    outcome: Option<&'static str>,
     evaluations: Vec<Evaluation>,
     current: usize,
     revision: u64,
@@ -108,30 +117,29 @@ impl Game {
         Ok(())
     }
 
-    fn legal(&self) -> Vec<(String, Move)> {
+    fn legal(&self) -> Vec<Move> {
         let p = &self.position;
         if p.repetition().is_some() {
             return Vec::new();
         }
         p.playable_moves()
-            .into_iter()
-            .map(|mv| (move_to_mfen(mv, p.side), mv))
-            .collect()
     }
 
     fn snapshot(&self) -> Json<Snapshot> {
+        let legal = self.legal();
         Json(Snapshot {
             mfen: self.position.to_string(),
             startpos: self.startpos.clone(),
             evaluations: self.evaluations.clone(),
-            moves: self
-                .moves
-                .iter()
-                .map(|&(mv, side)| move_to_mfen(mv, side))
-                .collect(),
+            moves: self.moves.iter().map(|m| m.mfen.clone()).collect(),
+            notation: self.moves.iter().map(|m| m.notation.clone()).collect(),
+            outcome: notation::outcome(&self.position, legal.is_empty()),
             current: self.current,
             revision: self.revision,
-            legal: self.legal().into_iter().map(|(name, _)| name).collect(),
+            legal: legal
+                .into_iter()
+                .map(|mv| move_to_mfen(mv, self.position.side))
+                .collect(),
             check: self.position.checkers() != 0,
             repetition: self.position.repetition().map(|result| match result {
                 Repetition::Draw => "千日手で引き分け",
@@ -149,14 +157,19 @@ impl Game {
     }
 
     fn append(&mut self, name: &str) -> Result<(), Error> {
-        let (_, mv) = self
-            .legal()
-            .into_iter()
-            .find(|(s, _)| s == name)
+        let legal = self.legal();
+        let mv = legal
+            .iter()
+            .copied()
+            .find(|&mv| move_to_mfen(mv, self.position.side) == name)
             .ok_or((StatusCode::BAD_REQUEST, "この局面では指せない手です。"))?;
         self.moves.truncate(self.current);
-        self.moves.push((mv, self.position.side));
-        self.position.do_move(mv, None);
+        let notation = notation::play(&mut self.position, mv, &legal);
+        self.moves.push(RecordedMove {
+            mv,
+            mfen: name.into(),
+            notation,
+        });
         self.current += 1;
         self.evaluations.truncate(self.current);
         self.evaluations.push(Evaluation::new(&self.position));
@@ -171,12 +184,12 @@ impl Game {
             ));
         }
         while self.current < target {
-            self.position.do_move(self.moves[self.current].0, None);
+            self.position.do_move(self.moves[self.current].mv, None);
             self.current += 1;
         }
         while self.current > target {
             self.current -= 1;
-            self.position.undo_move(self.moves[self.current].0);
+            self.position.undo_move(self.moves[self.current].mv);
         }
         self.searches.clear();
         self.revision += 1;
@@ -304,6 +317,8 @@ struct Variation {
     mfen: String,
     value: Value,
     pv: Vec<String>,
+    notation: Vec<Notation>,
+    outcome: Option<&'static str>,
 }
 
 #[derive(Serialize, Default)]
@@ -325,28 +340,33 @@ pub struct Bestmove {
 }
 
 impl Bestmove {
-    fn from_search(info: Option<&SearchInfo>, side: Side) -> Self {
+    fn from_search(info: Option<&SearchInfo>, root: &Position) -> Self {
         let Some(info) = info else {
             return Self {
                 mfen: "resign".into(),
                 ..Self::default()
             };
         };
+        let side = root.side;
+        let root_moves = root.playable_moves();
         let variations: Vec<_> = info
             .variations()
             .map(|(mv, value, line)| {
-                let mut turn = side;
-                let pv = line
-                    .iter()
-                    .map(|&reply| {
-                        turn = !turn;
-                        move_to_mfen(reply, turn)
-                    })
-                    .collect();
+                let mut p = root.clone();
+                let mut notation = vec![notation::play(&mut p, *mv, &root_moves)];
+                let mut pv = Vec::with_capacity(line.len());
+                let mut legal = p.playable_moves();
+                for &reply in line {
+                    pv.push(move_to_mfen(reply, p.side));
+                    notation.push(notation::play(&mut p, reply, &legal));
+                    legal = p.playable_moves();
+                }
                 Variation {
                     mfen: move_to_mfen(*mv, side),
                     value: *value,
                     pv,
+                    notation,
+                    outcome: notation::outcome(&p, legal.is_empty()),
                 }
             })
             .collect();
@@ -433,7 +453,7 @@ impl Analysis {
     }
 
     fn run(mut self, stream: Option<&mpsc::UnboundedSender<Event>>) -> Result<Bestmove, Error> {
-        let side = self.position.side;
+        let root = self.position.clone();
         let disconnected = || stream.is_some_and(|tx| tx.is_closed());
         let info = search_with_progress(
             &mut self.position,
@@ -442,7 +462,7 @@ impl Analysis {
             || disconnected() || self.token.strong_count() == 0,
             |info| {
                 if let Some(tx) = stream {
-                    let _ = tx.send(Event::Info(Bestmove::from_search(Some(info), side)));
+                    let _ = tx.send(Event::Info(Bestmove::from_search(Some(info), &root)));
                 }
             },
         );
@@ -452,11 +472,11 @@ impl Analysis {
         if self.record_search && !disconnected() {
             if let Some(result) = &info {
                 let current = game.current;
-                game.evaluations[current].search_value = Some(black_score(side, result.value));
+                game.evaluations[current].search_value = Some(black_score(root.side, result.value));
             }
         }
         drop(game);
-        Ok(Bestmove::from_search(info.as_ref(), side))
+        Ok(Bestmove::from_search(info.as_ref(), &root))
     }
 }
 
@@ -537,6 +557,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn notation_follows_the_record_and_replaced_branches() {
+        let mut game = Game::default();
+        for name in ["A2A3", "B7B6", "A1A2", "B8C6", "A2F7S", "F8F7", "D4H"] {
+            game.append(name).unwrap();
+        }
+        let snapshot = game.seek(1).unwrap();
+        let labels: Vec<_> = snapshot.notation.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "▲歩a3",
+                "△歩b6",
+                "▲弓a2",
+                "△騎c6",
+                "▲射×f7",
+                "△将×f7",
+                "▲重打d4"
+            ]
+        );
+        assert!(snapshot.notation[4].description.contains("a2の弓"));
+        let replaced = game.play("G7G6").unwrap();
+        assert_eq!(replaced.notation.len(), 2);
+        assert_eq!(replaced.notation[1].text, "△歩g6");
+    }
+
+    #[test]
+    fn mate_and_perpetual_check_name_the_winner() {
+        let mut game = Game::from_start("k7/3N4/1K6/3N4/8/8/8/8 b - 0 0".into(), 0).unwrap();
+        assert_eq!(game.play("D5C7").unwrap().outcome, Some("先手勝ち"));
+        let mut game = Game::from_start("8/4k3/8/8/3N4/8/8/K7 b - 0 0".into(), 0).unwrap();
+        for _ in 0..2 {
+            for name in ["D4F5", "E7E6", "F5D4", "E6E7"] {
+                game.append(name).unwrap();
+            }
+        }
+        assert_eq!(game.snapshot().outcome, Some("後手勝ち"));
+    }
+
+    #[test]
     fn repetition_stops_play_until_the_record_is_rewound() {
         let mut game = Game::default();
         for _ in 0..2 {
@@ -547,6 +606,7 @@ mod tests {
         }
         let end = game.snapshot();
         assert_eq!(end.repetition, Some("千日手で引き分け"));
+        assert_eq!(end.outcome, Some("千日手"));
         assert!(end.legal.is_empty());
         assert!(game.play("B1A3").is_err());
         assert!(game.seek(7).unwrap().repetition.is_none());
@@ -617,6 +677,7 @@ mod tests {
         assert!(snapshot.legal.contains(&"E2D2D".to_string()));
         let after = game.play("E2D2D").unwrap();
         assert_eq!(after.moves, ["E2D2D"]);
+        assert_eq!(after.notation[0].text, "▲譲将d2");
         assert_eq!(after.mfen, "k2b4/8/8/8/8/8/3G4/3PK3 w - 1 0");
         assert_eq!(game.seek(0).unwrap().mfen, start);
         assert_eq!(game.seek(1).unwrap().mfen, after.mfen);
@@ -766,6 +827,16 @@ mod tests {
             assert_eq!(data["depth"], i + 1);
             let lines = data["variations"].as_array().unwrap();
             assert_eq!(lines.len(), 3);
+            for line in lines {
+                let mut replay = Game::default();
+                replay.append(line["mfen"].as_str().unwrap()).unwrap();
+                for reply in line["pv"].as_array().unwrap() {
+                    replay.append(reply.as_str().unwrap()).unwrap();
+                }
+                let snapshot = replay.snapshot();
+                assert_eq!(line["notation"], serde_json::json!(snapshot.notation));
+                assert_eq!(line["outcome"], serde_json::json!(snapshot.outcome));
+            }
             for key in ["mfen", "value", "pv"] {
                 assert_eq!(lines[0][key], data[key]);
             }
@@ -893,6 +964,8 @@ mod tests {
         assert_eq!(restored.current, 2);
         assert_eq!(restored.mfen, end.mfen);
         assert_eq!(restored.moves, end.moves);
+        assert_eq!(restored.notation[0].text, "▲譲位");
+        assert_eq!(restored.notation[1].text, "▲騎a3");
         assert_eq!(restored.evaluations[1].search_value, Some(123));
         assert_eq!(
             restored.evaluations[1].static_value,

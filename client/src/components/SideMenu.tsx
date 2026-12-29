@@ -1,6 +1,5 @@
 import { useEffect, useRef } from "react";
 import { Game } from "../utils/connect";
-import { moveName } from "../utils/game";
 
 type Props = {
     game: Game;
@@ -24,7 +23,6 @@ function Record({ game, seek }: Pick<Props, "game" | "seek">) {
                 list.scrollTop = row.offsetTop + row.offsetHeight - list.clientHeight;
         }
     }, [current]);
-    let black = game.startpos.split(" ")[1] === "b";
     const controls = [
         ["先頭", 0, "M6 5v14M18 5l-8 7 8 7"],
         ["一手戻る", current - 1, "M15 5l-8 7 8 7"],
@@ -62,23 +60,19 @@ function Record({ game, seek }: Pick<Props, "game" | "seek">) {
                 ))}
             </nav>
             <div className="rows relative flex-1 overflow-y-auto border border-black bg-white">
-                {["", ...moves].map((move, i) => {
-                    const side = black ? "先手" : "後手";
-                    if (move && move !== "D") black = !black;
-                    return (
-                        <button
-                            key={i}
-                            className="grid w-full grid-cols-[2rem_3rem_auto] items-center text-left
-                                enabled:hover:bg-[darksalmon] aria-[current=step]:bg-[lightsalmon]"
-                            ref={i === current ? active : null}
-                            aria-current={i === current ? "step" : undefined}
-                            onClick={() => seek(i)}>
-                            <small className="text-center">{i}</small>
-                            <span>{i ? side : ""}</span>
-                            <span>{i ? moveName(move) : "開始局面"}</span>
-                        </button>
-                    );
-                })}
+                {["開始局面", ...moves].map((move, i) => (
+                    <button
+                        key={i}
+                        title={game.notation?.[i - 1]?.description}
+                        className="grid w-full grid-cols-[2rem_auto] items-center text-left
+                            enabled:hover:bg-[darksalmon] aria-[current=step]:bg-[lightsalmon]"
+                        ref={i === current ? active : null}
+                        aria-current={i === current ? "step" : undefined}
+                        onClick={() => seek(i)}>
+                        <small className="text-center">{i}</small>
+                        <span className="whitespace-nowrap">{game.notation?.[i - 1]?.text ?? move}</span>
+                    </button>
+                ))}
             </div>
         </section>
     );
@@ -104,15 +98,15 @@ export default function SideMenu({ game, seek, busy, analyzing, playing, reset, 
                     onClick={analyze}>
                     {analyzing ? "検討終了" : "検討"}
                 </button>
-                {game.repetition ? (
-                    <span className="w-24" role="status">
-                        {game.repetition}
+                {game.outcome ? (
+                    <span
+                        className="w-24"
+                        role="status"
+                        title={game.repetition ?? (game.check ? "詰み" : "合法手なし")}>
+                        {game.outcome}
                     </span>
                 ) : (
-                    <>
-                        {game.check && <span>王手</span>}
-                        {!game.legal.length && <span>合法手なし</span>}
-                    </>
+                    game.check && <span>王手</span>
                 )}
             </fieldset>
             <fieldset disabled={playing || busy} className="flex min-h-0">

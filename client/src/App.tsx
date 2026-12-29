@@ -6,7 +6,7 @@ import SettingsDialog, { AnalysisSettings, MatchSettings } from "./components/Se
 import SideMenu from "./components/SideMenu";
 import { Allotment } from "allotment";
 import "allotment/dist/style.css";
-import { Position, Side, sideName, moveName } from "./utils/game";
+import { Position, Side, sideName } from "./utils/game";
 import { Analysis, Conflict, Game, request, streamSearch } from "./utils/connect";
 import { received, searched } from "./utils/slices/position";
 import { useSelector } from "./utils/store";
@@ -302,8 +302,7 @@ function App() {
 
     const analysisStatus = searching ? "検討中" : "検討モード（探索停止中）";
     const showArrows = !playing && !busy && (result?.final || (elapsed ?? 0) >= 0.2);
-    const outcome =
-        game.repetition ?? (!game.legal.length ? (game.check ? "詰み" : "合法手なし") + "・" + turn + "の負け" : "");
+    const outcome = game.outcome ?? game.repetition ?? (!game.legal.length ? "合法手なし" : null);
     return (
         <main className="flex h-full flex-col">
             <header
@@ -368,6 +367,11 @@ function App() {
                     </button>
                 </div>
             </header>
+            {!game.notation && (
+                <p className="bg-amber-100 px-3 py-1 text-sm">
+                    新しい棋譜表記を使うには、必要な棋譜をエクスポートしてからサーバーを更新し、再読み込みしてください。
+                </p>
+            )}
             {dialog && (
                 <SettingsDialog
                     initial={dialog}
@@ -469,7 +473,19 @@ function App() {
                                                         {line.value}
                                                     </strong>
                                                     <span className="min-w-0 flex-1">
-                                                        {[line.mfen, ...line.pv].map(moveName).join(" ")}
+                                                        {line.notation?.map((move, i) => (
+                                                            <span
+                                                                key={i}
+                                                                title={move.description}
+                                                                className="inline-block whitespace-nowrap
+                                                                    first:font-bold">
+                                                                {move.text}
+                                                                {"\u00a0"}
+                                                            </span>
+                                                        )) ?? [line.mfen, ...line.pv].join(" ")}
+                                                        {line.outcome && (
+                                                            <span className="whitespace-nowrap">{line.outcome}</span>
+                                                        )}
                                                     </span>
                                                 </li>
                                             ))}
