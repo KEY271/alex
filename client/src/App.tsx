@@ -347,6 +347,7 @@ function App() {
                             key={game.revision + "-" + playing}
                             game={game}
                             position={position}
+                            variations={!playing && result?.at === game.current ? result.variations : undefined}
                             play={(move) => run(() => commitMove(move, null))}
                             flipped={playing && black === "Alex" && white === "人"}
                         />

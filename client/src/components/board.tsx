@@ -1,6 +1,7 @@
 import { useState } from "react";
-import { Game } from "../utils/connect";
+import { Analysis, Game } from "../utils/connect";
 import { PieceType, Position, Side, sideName, square, squares } from "../utils/game";
+import CandidateArrows from "./CandidateArrows";
 import Dialog from "./Dialog";
 import Piece from "./Piece";
 
@@ -8,6 +9,7 @@ type Props = {
     game: Game;
     position: Position;
     flipped: boolean;
+    variations?: Analysis["variations"];
     disabled: boolean;
     play: (move: string) => void;
 };
@@ -27,7 +29,7 @@ function option(action: string) {
     return move.endsWith("S") ? "射撃" : "移動";
 }
 
-export default function Board({ game, position, play, flipped, disabled }: Props) {
+export default function Board({ game, position, play, flipped, disabled, variations }: Props) {
     const [transfer, setTransfer] = useState(false);
     const [selected, select] = useState("");
     const [choices, setChoices] = useState<string[]>([]);
@@ -169,9 +171,10 @@ export default function Board({ game, position, play, flipped, disabled }: Props
                     <div className="flex w-fit flex-grow">
                         <div className="grid h-full w-5 grid-rows-8">{rank}</div>
                         <div
-                            className="box-border grid aspect-square h-full flex-grow grid-cols-8 grid-rows-8 border-l-2
-                                border-t-2 border-black">
+                            className="relative box-border grid aspect-square h-full flex-grow grid-cols-8 grid-rows-8
+                                border-l-2 border-t-2 border-black">
                             {board}
+                            {variations && <CandidateArrows variations={variations} flipped={flipped} />}
                         </div>
                         <div className="grid h-full w-5 grid-rows-8">{rank}</div>
                     </div>
