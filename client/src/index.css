@@ -36,3 +36,8 @@ body,
         font-size: 11px;
     }
 }
+
+/* Leave room for the move list, playback controls and both stands. */
+.replay .board-layout {
+    height: clamp(11rem, min(100dvh - 15rem, 76vw - 4rem), 32rem);
+}

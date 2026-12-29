@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useDispatch } from "react-redux";
 import EvaluationGraph from "./components/EvaluationGraph";
 import Board from "./components/board";
+import ReplayDialog, { Replay } from "./components/ReplayDialog";
 import SettingsDialog, { AnalysisSettings, MatchSettings } from "./components/SettingsDialog";
 import SideMenu from "./components/SideMenu";
 import { Allotment } from "allotment";
@@ -45,8 +46,11 @@ function App() {
     const [dialog, setDialog] = useState<AnalysisSettings | MatchSettings | null>(null);
     const [elapsed, setElapsed] = useState<number | null>(null);
     const [result, setResult] = useState<Result | null>(null);
+    // Keep the selected line stable as deeper iterations replace the results.
+    const [replay, setReplay] = useState<Replay | null>(null);
     const [playing, setPlaying] = useState(false);
     const { black, white } = matchSettings;
+    const flipped = playing && black === "Alex" && white === "人";
     const search = useRef<ActiveSearch | null>(null);
     const searching = elapsed !== null;
     const [analyzing, setAnalyzing] = useState(false);
@@ -367,11 +371,12 @@ function App() {
                     </button>
                 </div>
             </header>
-            {!game.notation && (
+            {(!game.notation || result?.variations.some((line) => !line.positions)) && (
                 <p className="bg-amber-100 px-3 py-1 text-sm">
-                    新しい棋譜表記を使うには、必要な棋譜をエクスポートしてからサーバーを更新し、再読み込みしてください。
+                    読み筋再生を使うには、必要な棋譜をエクスポートしてからサーバーを更新し、再読み込みしてください。
                 </p>
             )}
+            {replay && <ReplayDialog {...replay} onClose={() => setReplay(null)} />}
             {dialog && (
                 <SettingsDialog
                     initial={dialog}
@@ -400,7 +405,7 @@ function App() {
                             position={position}
                             variations={showArrows && result?.at === game.current ? result.variations : undefined}
                             play={(move) => run(() => commitMove(move, null))}
-                            flipped={playing && black === "Alex" && white === "人"}
+                            flipped={flipped}
                         />
                         <SideMenu
                             playing={playing}
@@ -464,29 +469,44 @@ function App() {
                                         </div>
                                         <ol className="divide-y divide-slate-200 text-sm">
                                             {result.variations.map((line, index) => (
-                                                <li key={line.mfen} className="flex items-baseline gap-2 px-2 py-1">
-                                                    <span className="text-slate-500">{index + 1}位</span>
-                                                    <strong
-                                                        className="min-w-14 text-right tabular-nums"
-                                                        aria-label={"評価値 " + line.value}>
-                                                        {line.value > 0 ? "+" : ""}
-                                                        {line.value}
-                                                    </strong>
-                                                    <span className="min-w-0 flex-1">
-                                                        {line.notation?.map((move, i) => (
-                                                            <span
-                                                                key={i}
-                                                                title={move.description}
-                                                                className="inline-block whitespace-nowrap
-                                                                    first:font-bold">
-                                                                {move.text}
-                                                                {"\u00a0"}
+                                                <li key={line.mfen}>
+                                                    <button
+                                                        type="button"
+                                                        disabled={!line.positions}
+                                                        aria-haspopup="dialog"
+                                                        onClick={() => setReplay({ line, rank: index + 1, flipped })}
+                                                        className="flex w-full items-baseline gap-2 px-2 py-1 text-left
+                                                            enabled:hover:bg-blue-50">
+                                                        <span className="text-slate-500">{index + 1}位</span>
+                                                        <strong
+                                                            className="min-w-14 text-right tabular-nums"
+                                                            aria-label={"評価値 " + line.value}>
+                                                            {line.value > 0 ? "+" : ""}
+                                                            {line.value}
+                                                        </strong>
+                                                        <span className="min-w-0 flex-1">
+                                                            {line.notation?.map((move, i) => (
+                                                                <span
+                                                                    key={i}
+                                                                    title={move.description}
+                                                                    className="inline-block whitespace-nowrap
+                                                                        first:font-bold">
+                                                                    {move.text}
+                                                                    {"\u00a0"}
+                                                                </span>
+                                                            )) ?? [line.mfen, ...line.pv].join(" ")}
+                                                            {line.outcome && (
+                                                                <span className="whitespace-nowrap">
+                                                                    {line.outcome}
+                                                                </span>
+                                                            )}
+                                                        </span>
+                                                        {line.positions && (
+                                                            <span className="shrink-0 font-medium text-blue-800">
+                                                                ▶ 再生
                                                             </span>
-                                                        )) ?? [line.mfen, ...line.pv].join(" ")}
-                                                        {line.outcome && (
-                                                            <span className="whitespace-nowrap">{line.outcome}</span>
                                                         )}
-                                                    </span>
+                                                    </button>
                                                 </li>
                                             ))}
                                         </ol>

@@ -318,6 +318,7 @@ struct Variation {
     value: Value,
     pv: Vec<String>,
     notation: Vec<Notation>,
+    positions: Vec<String>,
     outcome: Option<&'static str>,
 }
 
@@ -354,11 +355,13 @@ impl Bestmove {
             .map(|(mv, value, line)| {
                 let mut p = root.clone();
                 let mut notation = vec![notation::play(&mut p, *mv, &root_moves)];
+                let mut positions = vec![root.to_string(), p.to_string()];
                 let mut pv = Vec::with_capacity(line.len());
                 let mut legal = p.playable_moves();
                 for &reply in line {
                     pv.push(move_to_mfen(reply, p.side));
                     notation.push(notation::play(&mut p, reply, &legal));
+                    positions.push(p.to_string());
                     legal = p.playable_moves();
                 }
                 Variation {
@@ -366,6 +369,7 @@ impl Bestmove {
                     value: *value,
                     pv,
                     notation,
+                    positions,
                     outcome: notation::outcome(&p, legal.is_empty()),
                 }
             })
@@ -829,10 +833,14 @@ mod tests {
             assert_eq!(lines.len(), 3);
             for line in lines {
                 let mut replay = Game::default();
+                let mut positions = vec![replay.position.to_string()];
                 replay.append(line["mfen"].as_str().unwrap()).unwrap();
+                positions.push(replay.position.to_string());
                 for reply in line["pv"].as_array().unwrap() {
                     replay.append(reply.as_str().unwrap()).unwrap();
+                    positions.push(replay.position.to_string());
                 }
+                assert_eq!(line["positions"], serde_json::json!(positions));
                 let snapshot = replay.snapshot();
                 assert_eq!(line["notation"], serde_json::json!(snapshot.notation));
                 assert_eq!(line["outcome"], serde_json::json!(snapshot.outcome));

@@ -6,12 +6,12 @@ import Dialog from "./Dialog";
 import Piece from "./Piece";
 
 type Props = {
-    game: Game;
+    game: Pick<Game, "moves" | "current" | "legal">;
     position: Position;
     flipped: boolean;
     variations?: Analysis["variations"];
     disabled: boolean;
-    play: (move: string) => void;
+    play?: (move: string) => void;
 };
 
 const handPieces = [
@@ -56,7 +56,7 @@ export default function Board({ game, position, play, flipped, disabled, variati
         const options = targets.get(coord);
         const onClick = () => {
             if (options) {
-                if (options.length === 1) play(options[0]);
+                if (options.length === 1) play?.(options[0]);
                 else setChoices(options);
             } else select(side === position.side && selected !== coord ? coord : "");
         };
@@ -69,10 +69,10 @@ export default function Board({ game, position, play, flipped, disabled, variati
                 className="box-border border-b-2 border-r-2 border-black bg-[bisque] data-[border=true]:border-b-red-600">
                 <button
                     aria-label={coord}
-                    disabled={disabled}
+                    disabled={disabled || !play}
                     onClick={onClick}
                     data-rev={side === top}
-                    data-piece={side == position.side || !!options}
+                    data-piece={!!play && (side == position.side || !!options)}
                     data-selected={selected === coord}
                     data-movable={!!options}
                     data-history={!selected && last.includes(coord)}
@@ -110,7 +110,7 @@ export default function Board({ game, position, play, flipped, disabled, variati
                 <button
                     key={pt}
                     aria-label={name}
-                    disabled={disabled || !n || side !== position.side}
+                    disabled={disabled || !play || !n || side !== position.side}
                     data-selected={side === position.side && selected === code}
                     className="flex w-fit data-[selected=true]:bg-red-500"
                     onClick={() => select(selected === code ? "" : code)}>
@@ -142,16 +142,18 @@ export default function Board({ game, position, play, flipped, disabled, variati
     };
     return (
         <>
-            <Dialog
-                text={selected === "A" ? "弓に装填する矢の本数" : "移動または射撃を選択"}
-                isOpen={choices.length > 0}
-                onClose={() => setChoices([])}
-                candidates={[...choices.map((move): [string, string] => [option(move), move]), ["取消", ""]]}
-                action={(move) => () => {
-                    setChoices([]);
-                    if (move) play(move);
-                }}
-            />
+            {play && (
+                <Dialog
+                    text={selected === "A" ? "弓に装填する矢の本数" : "移動または射撃を選択"}
+                    isOpen={choices.length > 0}
+                    onClose={() => setChoices([])}
+                    candidates={[...choices.map((move): [string, string] => [option(move), move]), ["取消", ""]]}
+                    action={(move) => () => {
+                        setChoices([]);
+                        if (move) play(move);
+                    }}
+                />
+            )}
             <div className="board-layout flex w-fit gap-2">
                 <div className="flex h-full rotate-180 flex-col justify-end gap-1">
                     <div
@@ -161,7 +163,7 @@ export default function Board({ game, position, play, flipped, disabled, variati
                         {sideName(top)}番
                     </div>
                     <div className="rotate-180 border border-black bg-white px-1">{flipped ? "☗ 先手" : "☖ 後手"}</div>
-                    {demise(top)}
+                    {play && demise(top)}
                     <div className="hand grid h-[calc((100%-40px)/8*6)] w-fit grid-rows-6 bg-[goldenrod]">
                         {hand(top)}
                     </div>
@@ -187,7 +189,7 @@ export default function Board({ game, position, play, flipped, disabled, variati
                         {sideName(bottom)}番
                     </div>
                     <div className="border border-black bg-white px-1">{flipped ? "☖ 後手" : "☗ 先手"}</div>
-                    {demise(bottom)}
+                    {play && demise(bottom)}
                     <div className="hand grid h-[calc((100%-40px)/8*6)] w-fit grid-rows-6 bg-[goldenrod]">
                         {hand(bottom)}
                     </div>

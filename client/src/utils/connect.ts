@@ -16,7 +16,7 @@ export type Game = {
 };
 
 type SearchLine = { mfen: string; value: number; pv: string[] };
-type Variation = SearchLine & { notation: Notation[]; outcome: Outcome };
+export type Variation = SearchLine & { notation: Notation[]; outcome: Outcome; positions: string[] };
 
 export type Analysis = SearchLine & {
     variations: Variation[];
