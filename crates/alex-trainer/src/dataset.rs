@@ -52,7 +52,7 @@ fn selection(game: &Value, opening: usize) -> Result<HashSet<usize>> {
     Ok(candidates.into_iter().take(128).map(|c| c.2).collect())
 }
 
-fn label(game: Value, nodes: u64) -> Result<Value> {
+fn label(game: Value, nodes: u64, mixed: bool) -> Result<Value> {
     let startpos = game_start(&game)?;
     let mut p: Position = startpos.parse()?;
     let mut seen = HashSet::new();
@@ -66,6 +66,16 @@ fn label(game: Value, nodes: u64) -> Result<Value> {
         None
     };
     let teacher = &*STAGE5;
+    if mixed
+        && (selected.is_none()
+            || game["teacher"] != "stage5"
+            || !matches!(game["nodes"].as_u64(), Some(n) if n > 0 && n < nodes)
+            || game["searches"].as_array().map(Vec::len) != game["moves"].as_array().map(Vec::len))
+    {
+        return Err("Expected diverse games with recorded searches below the retry budget".into());
+    }
+    let mut retries = 0;
+    let mut deep_rows = Vec::new();
     for (ply, m) in game["moves"]
         .as_array()
         .ok_or("missing moves")?
@@ -85,20 +95,26 @@ fn label(game: Value, nodes: u64) -> Result<Value> {
             }
         };
         if retain {
-            // Only a completed single-PV search at the same budget is reusable.
-            // Older records and sampled opening moves have no cached result.
-            let cached =
-                if selected.is_some() && game["teacher"] == "stage5" && game["nodes"] == nodes {
-                    serde_json::from_value::<Option<(i16, usize)>>(game["searches"][ply].clone())?
-                } else {
-                    None
-                };
+            // Mixed labels keep completed single-PV scores from depth two onward.
+            let cached = if selected.is_some()
+                && game["teacher"] == "stage5"
+                && (mixed || game["nodes"] == nodes)
+            {
+                serde_json::from_value::<Option<(i16, usize)>>(game["searches"][ply].clone())?
+                    .filter(|&(_, depth)| !mixed || depth >= 2)
+            } else {
+                None
+            };
             match cached.or_else(|| {
+                retries += 1;
                 search_nodes(&mut p, nodes, teacher).map(|info| (info.value, info.depth))
             }) {
                 None => incomplete += 1,
                 Some((value, _)) if value.abs() >= VALUE_WIN => mates += 1,
                 Some((value, depth)) => {
+                    if mixed && cached.is_none() {
+                        deep_rows.push(rows.len());
+                    }
                     let mut us = Vec::new();
                     let mut them = Vec::new();
                     features(&p, |a, b| {
@@ -120,13 +136,19 @@ fn label(game: Value, nodes: u64) -> Result<Value> {
     }
     let mut record = json!({"startpos":startpos,"seed":game["seed"],"score":game["black_score"],"reason":game["reason"],"nodes":nodes,"incomplete":incomplete,"mates":mates,"rows":rows});
     record["teacher"] = json!("stage5");
+    if mixed {
+        record["nodes"] = game["nodes"].clone();
+        record["retry_nodes"] = json!(nodes);
+        record["retries"] = json!(retries);
+        record["deep_rows"] = json!(deep_rows);
+    }
     if selected.is_some() {
         record["profile"] = game["profile"].clone();
     }
     Ok(record)
 }
 
-pub fn generate(path: &str, nodes: u64, workers: usize) -> Result<()> {
+pub fn generate(path: &str, nodes: u64, workers: usize, mixed: bool) -> Result<()> {
     if workers == 0 || nodes == 0 {
         return Err("Expected positive node and worker counts".into());
     }
@@ -140,7 +162,7 @@ pub fn generate(path: &str, nodes: u64, workers: usize) -> Result<()> {
                     loop {
                         let line = input.lock().unwrap().next();
                         let Some(line) = line else { return Ok(()) };
-                        println!("{}", label(serde_json::from_str(&line?)?, nodes)?);
+                        println!("{}", label(serde_json::from_str(&line?)?, nodes, mixed)?);
                     }
                 },
             )?);
@@ -163,7 +185,7 @@ mod tests {
         assert_eq!(game["teacher"], "stage5");
         assert_eq!(game["opening"], 4);
         assert!(game.get("profile").is_none());
-        let rows = label(game, 200).unwrap();
+        let rows = label(game, 200, false).unwrap();
         assert_eq!(rows["teacher"], "stage5");
         assert!(rows.get("profile").is_none());
     }
@@ -181,12 +203,25 @@ mod tests {
         let mut original = game.clone();
         original.as_object_mut().unwrap().remove("searches");
         assert_eq!(
-            label(game.clone(), 200).unwrap(),
-            label(original.clone(), 200).unwrap()
+            label(game.clone(), 200, false).unwrap(),
+            label(original.clone(), 200, false).unwrap()
         );
-        let rows = label(game.clone(), 400).unwrap();
+        let rows = label(game.clone(), 400, false).unwrap();
         assert_eq!(rows["teacher"], "stage5");
         assert!(rows["rows"].as_array().unwrap().len() <= 128);
-        assert_eq!(rows, label(original, 400).unwrap());
+        assert_eq!(rows, label(original.clone(), 400, false).unwrap());
+        assert!(label(original, 400, true).is_err());
+        let mixed = label(game, 400, true).unwrap();
+        assert_eq!(mixed["nodes"], 200);
+        assert_eq!(mixed["retry_nodes"], 400);
+        let deep = mixed["deep_rows"].as_array().unwrap();
+        assert!(!deep.is_empty());
+        for (i, row) in mixed["rows"].as_array().unwrap().iter().enumerate() {
+            if deep.contains(&json!(i)) {
+                assert!(rows["rows"].as_array().unwrap().contains(row));
+            } else {
+                assert!(row[2].as_u64().unwrap() >= 2);
+            }
+        }
     }
 }

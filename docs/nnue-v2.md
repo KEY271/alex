@@ -1,6 +1,6 @@
 # 整数版 NNUE
 
-整数版は学習・比較用のモデルです。[学習手順](training.md)の `train.py` または `sweep.py` に `--arch` で構成を指定します。省略時は[浮動小数点版](nnue.md)の `legacy` です。`alex-trainer check` と `arena` は両形式を扱えます。
+GUI と CLI は整数版の `threats` を使います。[学習手順](training.md)の `train.py` または `sweep.py` に `--arch` で構成を指定します。省略時は[浮動小数点版](nnue.md)の `legacy` です。`alex-trainer check` と `arena` は両形式を扱えます。
 
 ## モデル構成
 
@@ -56,3 +56,27 @@ bash src/training/stage6/finish.sh > finish.log 2>&1
 ```
 
 同じ作業ディレクトリで再実行すると完了済みの棋譜、モデル、対戦結果を再利用します。入力や設定を変える場合は別のディレクトリを使ってください。
+
+### 速度を優先する場合
+
+新しい作業ディレクトリで、生成と学習の両方に同じ設定を指定します。
+
+```sh
+export LABEL_MODE=label-fast
+bash src/training/stage6/generate.sh > generate.log 2>&1
+bash src/training/stage6/finish.sh > finish.log 2>&1
+```
+
+自己対局と教師付けをともに 2,000 ノードで行います。完了した探索値は深さ 1 でも使い、候補手からの抽選などで探索値がない局面だけ同じ予算で探索します。評価差による早期終局や終盤の探索量削減は行いません。`inspect_data.py --production --fast` で初期配置と探索予算を検査します。
+
+### 一部の局面を深く再探索する場合
+
+全局面を 20,000 ノードで再探索する代わりに、上の手順の最後の行を次のように変更できます。別の方式で作成済みの `rows/` がない作業ディレクトリを使ってください。
+
+```sh
+LABEL_MODE=label-mixed bash src/training/stage6/finish.sh > finish.log 2>&1
+```
+
+`alex-trainer label-mixed games.jsonl 20000 16` は、`diverse` が記録した Stage 5 の探索値のうち深さ 2 以上のものを使います。深さ 1 以下、候補手からの抽選などで探索値がない場合は 20,000 ノードで再探索します。自己対局は毎手 5,000 ノードの設定を維持し、評価差による早期終局は行いません。終局条件と 1 局あたり最大 128 局面の抽出規則は共通です。
+
+出力の `nodes` は自己対局時の予算、`retry_nodes` は再探索時の予算、`retries` は不採用分も含む再探索回数です。`deep_rows` には再探索して採用した局面の `rows` 内の添字を 0 始まりで記録します。`inspect_data.py --production --mixed` は矢 2 本の初期配置、両方の探索予算、再探索した局面の記録を検査します。

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 from arena import match
 from fit import validate, Network
-from inspect_data import inspect
+from inspect_data import check_mixed, inspect
 
 
 class Stage6Tests(unittest.TestCase):
@@ -40,6 +40,26 @@ class Stage6Tests(unittest.TestCase):
         self.write([dict(seed=1, rows=[]), dict(seed=2, rows=[], startpos="two-arrow")])
         with self.assertRaisesRegex(ValueError, "Mixed starting positions"):
             inspect([self.path])
+
+    def test_fast_labels_allow_depth_one_but_reject_mixed_budgets(self):
+        game = dict(seed=1, nodes=2000, startpos="cngkpgnc/llhhhhll/8/8/8/8/LLHHHHLL/CNGPKGNC b - 0 0",
+                    rows=[[True, 0, 1, 0, [0, 1344], [0, 1344]]])
+        self.write([game])
+        self.assertEqual(inspect([self.path], fast=True)["positions"]["train"], 1)
+        for change in (dict(nodes=5000), dict(retry_nodes=20000), dict(startpos=None)):
+            self.write([game | change])
+            with self.assertRaisesRegex(ValueError, "Invalid fast labels"):
+                inspect([self.path], fast=True)
+
+    def test_mixed_labels_require_retries_for_shallow_scores(self):
+        game = dict(seed=1, nodes=5000, retry_nodes=20000, retries=1, deep_rows=[0],
+                    startpos="cngkpgnc/llhhhhll/8/8/8/8/LLHHHHLL/CNGPKGNC b - 0 0",
+                    rows=[[True, 0, 1], [False, 0, 2]])
+        check_mixed(game)
+        for change in (dict(deep_rows=[1]), dict(retries=0), dict(nodes=20000),
+                       dict(startpos=None), dict(deep_rows=[2])):
+            with self.assertRaises(ValueError):
+                check_mixed(game | change)
 
     def test_validation_compares_static_on_known_results_only(self):
         self.write([dict(seed=i, reason=reason, score=1,

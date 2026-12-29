@@ -8,7 +8,18 @@ from pathlib import Path
 import numpy as np
 
 
-def inspect(paths, production=False):
+def check_mixed(game):
+    rows = game["rows"]
+    deep = set(game["deep_rows"])
+    if (game["nodes"] != 5000 or game["retry_nodes"] != 20000
+            or game.get("startpos") != "cngkpgnc/llhhhhll/8/8/8/8/LLHHHHLL/CNGPKGNC b - 0 0"
+            or not len(deep) <= game["retries"] <= 128
+            or sorted(deep) != game["deep_rows"] or not deep.issubset(range(len(rows)))
+            or any(row[2] < 2 and i not in deep for i, row in enumerate(rows))):
+        raise ValueError(f"Invalid mixed labels at {game['seed']}")
+
+
+def inspect(paths, production=False, mixed=False, fast=False):
     seen = set()
     starts = set()
     games = Counter()
@@ -28,10 +39,18 @@ def inspect(paths, production=False):
                 if seed in seen:
                     raise ValueError(f"Duplicate game {seed}")
                 seen.add(seed)
+                if fast and (game["nodes"] != 2000 or "retry_nodes" in game
+                             or game.get("startpos") != "cngkpgnc/llhhhhll/8/8/8/8/LLHHHHLL/CNGPKGNC b - 0 0"):
+                    raise ValueError(f"Invalid fast labels at {seed}")
+                if mixed:
+                    check_mixed(game)
+                    positions["retries"] += game["retries"]
+                    positions["deep"] += len(game["deep_rows"])
                 if production:
                     if (not 0 <= seed - 1000000 - 1000 * shard < 1000
                             or game["teacher"] != "stage5" or game["profile"] != seed // 5 % 5
-                            or game["nodes"] != 20000 or len(game["rows"]) > 128):
+                            or (not mixed and not fast and (game["nodes"] != 20000 or "retry_nodes" in game))
+                            or len(game["rows"]) > 128):
                         raise ValueError(f"Unexpected game metadata at {seed}")
                 if seed % 5 == 0:
                     games["validation"] += 1
@@ -93,8 +112,11 @@ if __name__ == "__main__":
     parser.add_argument("rows", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--production", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--mixed", action="store_true")
+    mode.add_argument("--fast", action="store_true")
     args = parser.parse_args()
     files = sorted(args.rows.glob("*.jsonl")) if args.rows.is_dir() else [args.rows]
-    result = inspect(files, args.production)
+    result = inspect(files, args.production, args.mixed, args.fast)
     args.output.write_text(json.dumps(result, indent=2) + "\n")
     print(result)

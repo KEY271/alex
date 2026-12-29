@@ -274,9 +274,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     if args.len() == 3 && args[0] == "check" {
         return check(&args[1], &args[2]);
     }
-    if args.len() == 4 && args[0] == "label" {
-        return dataset::generate(&args[1], args[2].parse()?, args[3].parse()?)
-            .map_err(|e| e.to_string().into());
+    if args.len() == 4 && matches!(args[0].as_str(), "label" | "label-mixed") {
+        return dataset::generate(
+            &args[1],
+            args[2].parse()?,
+            args[3].parse()?,
+            args[0] == "label-mixed",
+        )
+        .map_err(|e| e.to_string().into());
     }
     if args.first().is_some_and(|a| a == "extract") {
         return match args.len() {
@@ -291,7 +296,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let usage = concat!(
         "alex-trainer selfplay|generate|diverse GAMES NODES SEED THREADS | ",
         "arena PAIRS NODES SEED THREADS MODEL [OPPONENT] | ",
-        "label GAMES.jsonl NODES THREADS | check NETWORK REFERENCES.jsonl | ",
+        "label|label-mixed GAMES.jsonl NODES THREADS | check NETWORK REFERENCES.jsonl | ",
         "geometry [threats] | extract GAMES.jsonl [WEIGHTS.json]"
     );
     let candidate = match args.first().map(String::as_str) {

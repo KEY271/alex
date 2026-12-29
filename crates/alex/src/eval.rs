@@ -32,17 +32,19 @@ pub enum Evaluator {
     Hybrid(Box<crate::nnue::Network>),
 }
 
-fn stage5_network() -> Box<crate::nnue::Network> {
+/// Frozen teacher for Stage 6 data generation and comparisons.
+pub static STAGE5: LazyLock<Evaluator> = LazyLock::new(|| {
     let network = crate::nnue::Network::load(include_bytes!("../../../training/nnue/stage5.nnue"))
         .expect("Invalid embedded Stage 5 NNUE");
-    Box::new(network)
-}
+    Evaluator::Neural(Box::new(network))
+});
 
-/// Unmodified Stage 5 for comparisons.
-pub static STAGE5: LazyLock<Evaluator> = LazyLock::new(|| Evaluator::Neural(stage5_network()));
-
-/// Shared by timed search and the GUI's static evaluation graph.
-pub static HYBRID: LazyLock<Evaluator> = LazyLock::new(|| Evaluator::Hybrid(stage5_network()));
+/// Stage 6 threats-p100 with the endgame adjustment for search and the GUI.
+pub static HYBRID: LazyLock<Evaluator> = LazyLock::new(|| {
+    let network = crate::nnue::Network::load(include_bytes!("../../../training/nnue/stage6.nnue"))
+        .expect("Invalid embedded Stage 6 NNUE");
+    Evaluator::Hybrid(Box::new(network))
+});
 
 /// Classical baseline for training and paired comparisons.
 pub static DEFAULT: LazyLock<Evaluator> = LazyLock::new(|| Evaluator::new(DEFAULT_WEIGHTS));

@@ -12,7 +12,10 @@ until grep -qx complete generate.log; do
 done
 echo "$(date -Is) labeling"
 bash "$scripts/label.sh" > label.log 2>&1
-"$py" -u "$scripts/inspect_data.py" rows coverage.json --production > coverage.log
+options=(--production)
+if [[ ${LABEL_MODE:-label} == label-mixed ]]; then options+=(--mixed); fi
+if [[ ${LABEL_MODE:-label} == label-fast ]]; then options+=(--fast); fi
+"$py" -u "$scripts/inspect_data.py" rows coverage.json "${options[@]}" > coverage.log
 cat coverage.json
 mkdir -p models
 for name in pair legacy threats-scaled crown threats royal wide; do
