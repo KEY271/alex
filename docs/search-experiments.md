@@ -57,3 +57,62 @@ The fixed revision `cdbef9a` played both opponents on the same fresh openings wi
 The clearest gain is at 20 ms against the pre-fix build. Mean completed depth fell from 4.04 to 3.88 in that match. The fixed engine and its opponent averaged 20.52 and 20.56 ms respectively on completed searches. The fallback ran 83 times in 32,536 turns for the fixed build and 124 times in 32,500 turns for its opponent. In the 19 pairs with no fallback on either side, the fixed build scored 71.1%. This subset depends on search behavior and is descriptive only.
 
 The 100 ms comparisons have wide intervals. These games do not establish superiority over the original engine or predict strength at multi-second clocks. All 1,056 games (458,396 plies) replayed successfully under the original revision's rules, including terminal results.
+
+## Hybrid search parameters
+
+The next experiment used `cdbef9a` as the reference. It kept the evaluator and network fixed. The first phase used positions from the 320 games at 20 ms above. Sample plies 8, 40, 100, 180, 300, 500 and 720, adding the zero-based game index modulo 17 to each ply. Replay all earlier moves to preserve history.
+
+### Calibration
+
+An 80,000-node search yielded 1,548 distinct position keys with a completed iteration. In the 1,526 cases with a nonterminal depth-four result, the median absolute score change from depth three was 74 points and the 90th percentile was 229. The old aspiration window had a half-width of 80. Including retries, 6,386 of 13,142 completed window attempts failed.
+
+Fresh scout searches at reduced and nominal depth also tested late move reductions. With a one-ply reduction, 183 of 7,688 replayed fail-lows exceeded alpha at nominal depth. With a two-ply reduction, 226 of 6,647 did. Each replay had up to 5,000 nodes with the same window and history but fresh tables and ordering. These counts measure disagreement between two selective searches.
+
+The first 100 games supplied 491 cases for 40 profiles at 10,000 nodes. The sweep varied 17 settings individually across aspiration, reverse and quiet futility, quiet move limits, late move reductions, ProbCut, SEE, internal iterative reductions, singular extension and correction history. The next 100 games supplied 481 cases for 22 combinations at 12,000 nodes. On disputed moves in these two sets, a separate 40,000-node search evaluated each proposed continuation. Several deeper pruning settings rarely affected a decision at these budgets.
+
+The last 120 games supplied 581 cases for a 40,000-node comparison. The table shows failed attempts divided by all completed aspiration attempts, mean completed depth, and moves matching the reference at 80,000 nodes. Agreement favors settings similar to the reference. The last column comes from separate exploratory matches against `cdbef9a` at 20 ms using the same 32 openings for every candidate (seeds 810000–810031).
+
+| Half-width | Reverse futility per ply | Failed attempts | Depth | Moves matching | W / D / L | Score |
+|---:|---:|---:|---:|---:|---:|---:|
+| 80 | 220 | 49.1% | 6.34 | 483 | — | — |
+| 240 | 220 | 10.7% | 6.41 | 434 | 25 / 7 / 32 | 44.5% |
+| 240 | 360 | 13.5% | 6.14 | 403 | 36 / 6 / 22 | 60.9% |
+| 400 | 540 | 3.9% | 5.89 | 399 | 19 / 7 / 38 | 35.2% |
+
+The highest scoring combination, 240 and 360, went into `06db8a6` for hybrid evaluation. The ±40 adjustment for improvement and cut prediction stayed fixed. The classical and raw neural evaluators kept their original margins. On all 581 cases the implementation reproduced the chosen profile's move, score, depth, aspiration counts and LMR counts.
+
+### Reverse futility checks
+
+Sample up to 16 reverse futility cutoffs per reference search, one at each successive 2,500-node threshold starting at zero. At each sample, rerun the scout with that cutoff disabled at the sampled ply. Preserve the position history, previous static comparison, cut prediction, depth and window. Use fresh tables, correction history and ordering, with a limit of 5,000 nodes. All 9,046 probes completed.
+
+Applying the new threshold to the old tree would have avoided 3,359 cutoffs. In 217 of these (6.5%), the replay scored below beta. Among 5,687 retained cutoffs, 117 (2.1%) scored below beta. This indicates where the extra work goes. Changes to ordering and pruning can also change the tree and the final move.
+
+Of the 217 disagreements in the avoided group, 200 occurred with one ply left. A further trial used 360 only at that depth and 220 elsewhere, keeping a half-width of 240. Mean depth recovered to 6.25 on the same 581 positions with a failure rate of 13.6%. It still fell short of the reference depth of 6.34. This exploratory variant did not enter the confirmation matches.
+
+### Independent matches
+
+The selected profile faced `cdbef9a` on seeds 820000–820099 at 20 ms and 830000–830023 at 100 ms. Intervals and p-values use the opening-pair method above. Depth and time averages exclude turns that required a fallback. The candidate appears first in each pair of columns.
+
+| Time | W / D / L | Score | 95% interval | Paired p | Depth | Mean ms | Fallbacks |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 20 ms | 82 / 26 / 92 | 47.5% | 41.2–53.8% | 0.48 | 3.69 / 3.82 | 20.27 / 20.24 | 141 / 150 |
+| 100 ms | 23 / 1 / 24 | 49.0% | 37.1–60.8% | 1.00 | 5.67 / 5.86 | 100.49 / 100.49 | 1 / 0 |
+
+The exploratory lead did not replicate. Both intervals include 50%. Fewer retries came with a shallower completed search and no demonstrated gain in play, so the per-ply increase was dropped.
+
+### Flat margin follow-up
+
+A second trial kept the 240-point half-width and applied the 360-point margin and its ±40 adjustment once regardless of depth. This gives the same one-ply threshold as the selected profile and prunes more aggressively at two to four plies. At 40,000 nodes the mean depth was 6.336 compared with 6.337 for the reference. Window failures fell to 12.8%. The two engines selected different moves on 130 of 581 positions. The timed implementation reproduced the sweep's move, score, depth, aspiration and LMR counts on all 581 cases.
+
+This follow-up used new seeds 840000–840099 at 20 ms and 850000–850023 at 100 ms, again against `cdbef9a`. Some matches shared CPU time with builds and single-worker diagnostics. Compare the two players within each row. The sets of openings and machine load differ across runs.
+
+| Time | W / D / L | Score | 95% interval | Paired p | Depth | Mean ms | Fallbacks |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 20 ms | 89 / 21 / 90 | 49.75% | 42.9–56.6% | 1.00 | 3.69 / 3.72 | 20.22 / 20.21 | 127 / 102 |
+| 100 ms | 21 / 3 / 24 | 46.9% | 31.8–61.9% | 0.77 | 6.02 / 5.90 | 100.34 / 100.34 | 5 / 10 |
+
+The flat margin recovered depth at 100 ms without a demonstrated strength gain. The 38 pairs at 20 ms and 21 pairs at 100 ms without any fallback each scored 50%. The small samples allow substantial uncertainty, especially at 100 ms. The tests do not establish strength at longer clocks.
+
+### Decision
+
+Keep the reference half-width of 80 and the reverse futility margin of 220 ±40 per ply. Revision `fd9a197` names the constants and tests the cutoff boundary at depths one through four. It reproduced the reference move, score, depth, window counts and LMR counts in all 581 cases. The reference rules verified every move and result in the 688 new games (305,456 plies). The opening sequences for screening and both follow-ups were distinct from the tuning games and from each other.
