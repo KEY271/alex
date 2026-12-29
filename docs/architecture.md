@@ -114,6 +114,12 @@ In match mode, Alex submits the search result through the usual move submission 
 
 Changing only `grid` leaves the other representations inconsistent. When changing the effects of a move, check `do_move` and `undo_move` together. Both search and history navigation depend on this pair.
 
+### Mate in one
+
+Following the approach in [YaneuraOu](https://github.com/yaneurao/YaneuraOu/blob/82dc23c24e7a2f94c6131499974924322c73771e/source/engine/yaneuraou-engine/yaneuraou-search.cpp), normal search probes for mate before pruning on a table miss outside check, except during singular verification. Quiescence probes after stand-pat and table cutoffs, before searching captures. Checked nodes already search evasions. At the root a proven mate, including a countercheck, is the only move searched and reported in `root_moves`. Search stops after depth one because all winning lines have the same score.
+
+`Position::mate_in_one` filters steps and drops by checking squares. It also considers discovered checks, arrow returns and supplies. The engine plays each legal candidate, checks for a crown escape with the updated occupancy, and verifies that no legal evasion exists, including a combined crown transfer. The static evaluation remains unchanged.
+
 ### Iterative deepening
 
 Each completed iteration supplies the preferred line and score for the next depth. A timeout unwinds all moves and preserves the last completed result.

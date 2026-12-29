@@ -39,27 +39,21 @@ pub struct StateInfo {
 }
 
 impl StateInfo {
-    fn calculate_blockers(position: &Position, sq: Square) -> Bitboard {
+    pub(crate) fn calculate_blockers(position: &Position, side: Side, sq: Square) -> Bitboard {
         if sq == Square::NONE {
             return 0;
         }
         let mut blockers = 0;
         let x = sq as usize % 8;
         let y = sq as usize / 8;
-        if position.side == Side::Black
-            && y <= 5
-            && position.grid[(y + 2) * RANK_NB + x] == Piece::WHeavy
-        {
+        if side == Side::Black && y <= 5 && position.grid[(y + 2) * RANK_NB + x] == Piece::WHeavy {
             change_bit!(blockers, (y + 1) * RANK_NB + x);
         }
-        if position.side == Side::White
-            && y >= 2
-            && position.grid[(y - 2) * RANK_NB + x] == Piece::BHeavy
-        {
+        if side == Side::White && y >= 2 && position.grid[(y - 2) * RANK_NB + x] == Piece::BHeavy {
             change_bit!(blockers, (y - 1) * RANK_NB + x);
         }
         for pt in [PieceType::Archer1, PieceType::Archer2] {
-            for archer in position.piece_list[!position.side as usize][pt as usize] {
+            for archer in position.piece_list[!side as usize][pt as usize] {
                 if archer == Square::NONE {
                     break;
                 }
@@ -86,13 +80,13 @@ impl StateInfo {
                     let y = opp_crown as usize / 8;
                     if position.side == Side::Black
                         && y >= 2
-                        && position.grid[(y - 2) * RANK_NB + x] == Piece::None
+                        && position.grid[(y - 1) * RANK_NB + x] == Piece::None
                     {
                         change_bit!(check_bb[i], (y - 2) * RANK_NB + x);
                     }
                     if position.side == Side::White
                         && y <= 5
-                        && position.grid[(y + 2) * RANK_NB + x] == Piece::None
+                        && position.grid[(y + 1) * RANK_NB + x] == Piece::None
                     {
                         change_bit!(check_bb[i], (y + 2) * RANK_NB + x);
                     }
@@ -115,8 +109,8 @@ impl StateInfo {
             key,
             history_key,
             checkers,
-            blockers_king: Self::calculate_blockers(position, our_king),
-            blockers_prince: Self::calculate_blockers(position, our_prince),
+            blockers_king: Self::calculate_blockers(position, position.side, our_king),
+            blockers_prince: Self::calculate_blockers(position, position.side, our_prince),
             check_bb,
         }
     }

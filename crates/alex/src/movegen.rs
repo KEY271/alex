@@ -6,7 +6,7 @@ use strum::IntoEnumIterator;
 use crate::{
     bitboard::KG_BITBOARD,
     change_bit, foreach_bb,
-    position::Position,
+    position::{Position, StateInfo},
     types::{
         bit, get_from, get_move_type, get_pt, get_to, is_demise, make_move_drop, make_move_normal,
         make_move_return, make_move_shoot, make_move_supply, Bitboard, ExtMove, Move, MoveType,
@@ -87,6 +87,14 @@ impl MoveList {
 
     /// Generates normal moves.
     fn generate_move_normal(&mut self, position: &Position, target: Bitboard) {
+        self.generate_steps(position, |_, _| target);
+    }
+
+    fn generate_steps(
+        &mut self,
+        position: &Position,
+        targets: impl Fn(PieceType, Square) -> Bitboard,
+    ) {
         for pt in PieceType::iter() {
             if pt == PieceType::None {
                 continue;
@@ -94,7 +102,7 @@ impl MoveList {
             foreach_bb!(position.pieces_pt_side(pt, position.side), sq, {
                 let movable_sq =
                     KG_BITBOARD.movable_sq[pt.into_piece(position.side) as usize][sq as usize];
-                foreach_bb!(movable_sq & target, sq2, {
+                foreach_bb!(movable_sq & targets(pt, sq), sq2, {
                     self.push_vacating(
                         position,
                         make_move_normal(position.grid[sq2 as usize].split().0, sq, sq2),
@@ -102,20 +110,19 @@ impl MoveList {
                 });
             });
         }
-        foreach_bb!(position.heavy_attacks(position.side) & target, sq, {
+        foreach_bb!(position.heavy_attacks(position.side), sq, {
             let from = if position.side == Side::Black {
                 sq as usize - 16
             } else {
                 sq as usize + 16
             };
-            self.push_vacating(
-                position,
-                make_move_normal(
-                    position.grid[sq as usize].pt(),
-                    Square::from_usize(from).unwrap(),
-                    sq,
-                ),
-            );
+            let from = Square::from_usize(from).unwrap();
+            if bit(targets(PieceType::Heavy, from), sq as usize) != 0 {
+                self.push_vacating(
+                    position,
+                    make_move_normal(position.grid[sq as usize].pt(), from, sq),
+                );
+            }
         });
     }
 
@@ -149,14 +156,18 @@ impl MoveList {
         );
     }
 
-    /// Generates drop moves.
-    fn generate_move_drop(&mut self, position: &Position, target: Bitboard) {
+    fn drop_squares(position: &Position) -> Bitboard {
         let mask = if position.side == Side::Black {
             0x000000FFFFFFFFFF
         } else {
             0xFFFFFFFFFF000000
         };
-        let bb = !position.pieces() & mask & target;
+        !position.pieces() & mask
+    }
+
+    /// Generates drop moves.
+    fn generate_move_drop(&mut self, position: &Position, target: Bitboard) {
+        let bb = Self::drop_squares(position) & target;
 
         if position.count_hand(position.side, PieceType::Light) != 0 {
             foreach_bb!(bb, sq, { self.push(make_move_drop(PieceType::Light, sq)) });
@@ -208,6 +219,55 @@ impl MoveList {
         self.generate_move_return(position);
         self.generate_move_drop(position, 0xFFFFFFFFFFFFFFFF);
         self.generate_move_supply(position);
+    }
+
+    // Outside check, a shot cannot give check. The archer stays put and
+    // the landing square stays occupied or gains a non-attacking arrow.
+    fn generate_check_candidates(&mut self, p: &Position) {
+        let enemy = !p.side;
+        let discovered = StateInfo::calculate_blockers(p, enemy, p.crown_sq(enemy));
+        let checks = &p.states.last().unwrap().check_bb;
+        let targets = !p.pieces_side(p.side);
+        self.generate_steps(p, |pt, from| {
+            if bit(discovered, from as usize) != 0 {
+                targets
+            } else {
+                targets & checks[pt as usize]
+            }
+        });
+
+        if p.hands[p.side as usize] != 0 {
+            let empty = Self::drop_squares(p);
+            for pt in [
+                PieceType::Light,
+                PieceType::Heavy,
+                PieceType::General,
+                PieceType::Knight,
+                PieceType::Archer0,
+            ] {
+                if p.count_hand(p.side, pt) != 0 {
+                    // One and two arrows give identical checks and evasions.
+                    let pt = if pt == PieceType::Archer0
+                        && p.count_hand(p.side, PieceType::Arrow) != 0
+                    {
+                        PieceType::Archer1
+                    } else {
+                        pt
+                    };
+                    foreach_bb!(empty & checks[pt as usize], to, {
+                        self.push(make_move_drop(pt, to));
+                    });
+                }
+            }
+            if p.count_hand(p.side, PieceType::Arrow) != 0 {
+                let archers = p.pieces_pt_side(PieceType::Archer0, p.side);
+                foreach_bb!(archers & checks[PieceType::Archer1 as usize], to, {
+                    self.push(make_move_supply(to));
+                });
+            }
+        }
+        // A return can both uncover a line and load a distant archer.
+        self.generate_move_return(p);
     }
 
     /// Generates moves with capturing.
@@ -327,6 +387,46 @@ impl MoveList {
 }
 
 impl Position {
+    /// Find a legal check with no legal reply, including a crown transfer.
+    pub(crate) fn mate_in_one(&mut self) -> Option<Move> {
+        let mut candidates = MoveList::new();
+        if self.checkers() == 0 {
+            candidates.generate_check_candidates(self);
+        } else {
+            candidates.generate_evasion(self);
+        }
+        for candidate in candidates.slice(0) {
+            let mv = candidate.mv;
+            if !self.is_legal(mv) {
+                continue;
+            }
+            self.do_move(mv, None);
+            let mate = self.checkers() != 0 && !self.has_evasion();
+            self.undo_move(mv);
+            if mate {
+                return Some(mv);
+            }
+        }
+        None
+    }
+
+    fn has_evasion(&self) -> bool {
+        let crown = self.crown_sq(self.side);
+        let piece = self.grid[crown as usize];
+        let steps = KG_BITBOARD.movable_sq[piece as usize][crown as usize];
+        // Test common escapes before generating interpositions and transfers.
+        // Use the occupancy after moving the crown to catch x-ray attacks.
+        foreach_bb!(steps & !self.pieces_side(self.side), to, {
+            let mv = make_move_normal(self.grid[to as usize].pt(), crown, to);
+            if self.crown_is_safe_after(mv, crown) {
+                return true;
+            }
+        });
+        let mut replies = MoveList::new();
+        replies.generate_evasion(self);
+        replies.slice(0).iter().any(|reply| self.is_legal(reply.mv))
+    }
+
     fn transfer_recipient(&self) -> Option<Square> {
         let side = self.side as usize;
         let recipient = match self.demise[side] {
@@ -506,7 +606,7 @@ impl Position {
     // Test the final position without making a copy of the board or its history.
     // Only a captured enemy disappears. Loaded archers and heavy infantry
     // also need the updated occupancy to detect opened and blocked lines.
-    fn transfer_is_safe(&self, mv: Move, mut crown: Square) -> bool {
+    fn crown_is_safe_after(&self, mv: Move, mut crown: Square) -> bool {
         let enemy = !self.side;
         let to = get_to(mv);
         let target = 1u64 << to as usize;
@@ -555,7 +655,7 @@ impl Position {
         if is_demise(mv) {
             return self
                 .transfer_recipient()
-                .is_some_and(|sq| self.transfer_is_safe(mv, sq));
+                .is_some_and(|sq| self.crown_is_safe_after(mv, sq));
         }
         match get_move_type(mv) {
             MoveType::Normal | MoveType::Return => {
@@ -582,6 +682,93 @@ impl Position {
                 }
             }
             _ => true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::move_to_mfen;
+    use rand::{seq::SliceRandom, SeedableRng};
+    use rand_xoshiro::Xoshiro256StarStar;
+
+    fn check_mate(p: &mut Position) -> Option<Move> {
+        let before = p.to_string();
+        let key = p.zobrist_key();
+        let states = p.states.clone();
+        let found = p.mate_in_one();
+        assert_eq!(p.to_string(), before);
+        assert_eq!(p.zobrist_key(), key);
+        assert!(p.states == states);
+
+        // Independent of the candidate filters and fast escape test.
+        let mut all = MoveList::new();
+        all.generate(p, GenType::Legal);
+        let mates: Vec<_> = all
+            .slice(0)
+            .iter()
+            .map(|m| m.mv)
+            .filter(|&mv| {
+                p.do_move(mv, None);
+                let mate = p.checkers() != 0 && p.playable_moves().is_empty();
+                p.undo_move(mv);
+                mate
+            })
+            .collect();
+        assert_eq!(found.is_some(), !mates.is_empty(), "{before}");
+        if let Some(mv) = found {
+            assert!(mates.contains(&mv), "{before} {mv}");
+        }
+        found
+    }
+
+    #[test]
+    fn mating_checks_and_defenses() {
+        for (mfen, expected) in [
+            // Capture on the checking square with a two-step advance.
+            ("k7/3N4/lK6/8/H7/8/8/8 b - 0 0", Some("A4A6")),
+            ("8/8/8/h7/8/Lk6/3n4/K7 w - 0 0", Some("A5A3")),
+            // Load by supply or return.
+            ("k7/3N4/1K6/8/A7/8/8/8 b R 0 0", Some("A4R")),
+            ("k7/3N4/1K6/R7/A7/8/8/8 b - 0 0", Some("A5A4")),
+            // A pinned knight must transfer before moving.
+            ("k3b3/3N4/1G2N3/8/8/8/8/3PK3 b - 0 0", Some("E6C7D")),
+            // The same mate as a countercheck.
+            ("k3b3/3N4/1G6/3N4/8/8/8/3PK3 b - 0 0", Some("D5C7D")),
+            // Transfer and interposition each refute an apparent mate.
+            ("k6p/3N4/1K6/8/A7/8/8/8 b R 0 0", None),
+            ("k7/3N4/1K6/8/A7/8/8/8 b Rl 0 0", None),
+        ] {
+            let mut p: Position = mfen.parse().unwrap();
+            let mv = check_mate(&mut p).map(|mv| move_to_mfen(mv, p.side));
+            assert_eq!(mv.as_deref(), expected, "{mfen}");
+        }
+        // Vacating the file uncovers a loaded archer.
+        let mut p: Position = "k7/3N4/1K6/N7/B7/8/8/8 b - 0 0".parse().unwrap();
+        assert_eq!(get_from(check_mate(&mut p).unwrap()), Square::A5);
+    }
+
+    #[test]
+    fn mate_matches_exhaustive_play() {
+        let mut rng = Xoshiro256StarStar::seed_from_u64(605);
+        for start in [
+            "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0",
+            "3g3R/4H3/b4H2/1h6/Lb1lL3/2H3B1/3G4/P1H3k1 w Hl5h2g2n4a 1 0",
+        ] {
+            for _ in 0..5 {
+                let mut p: Position = start.parse().unwrap();
+                for _ in 0..100 {
+                    check_mate(&mut p);
+                    let Some(&mv) = p.playable_moves().choose(&mut rng) else {
+                        break;
+                    };
+                    p.do_move(mv, None);
+                    if p.repetition().is_some() {
+                        break;
+                    }
+                }
+            }
         }
     }
 }

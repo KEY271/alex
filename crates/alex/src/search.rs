@@ -343,10 +343,17 @@ fn run<'a>(
     if position.repetition().is_some() {
         return None;
     }
+    // All wins score VALUE_WIN. Restrict the root to a proven immediate
+    // mate so a longer win cannot tie it or consume the node budget.
+    let mate = position.mate_in_one();
     let mut moves = MoveList::new();
-    moves.generate(position, GenType::Legal);
-    if moves.size == 0 {
-        return None;
+    if let Some(mv) = mate {
+        moves.push(mv);
+    } else {
+        moves.generate(position, GenType::Legal);
+        if moves.size == 0 {
+            return None;
+        }
     }
     // Keep move generation and table construction outside the thinking time.
     let mut context = start()?;
@@ -384,6 +391,9 @@ fn run<'a>(
         pv.push(best.0);
         pv.extend_from_slice(best.2.as_slice());
         result = Some((depth, context.timer.seldepth, best.0, best.1, lines));
+        if mate.is_some() {
+            break;
+        }
     }
     let (depth, seldepth, mv, value, lines) = result?;
     let elapsed = context.timer.start.elapsed();
@@ -909,6 +919,15 @@ fn normal_search(
         context.timer.stats.tt_cutoffs += 1;
         return Some(value);
     }
+    // A stored search already tested for mate. Singular verification must
+    // never return a win from the move it is excluding.
+    if excluded.is_none() && hit.is_none() && position.checkers() == 0 {
+        if let Some(mv) = position.mate_in_one() {
+            pline.moves[0] = mv;
+            pline.size = 1;
+            return Some(VALUE_WIN);
+        }
+    }
     // A deep scout with no ordering hint gets a smaller budget. Propagate
     // the effective depth to every pruning rule and the stored bound.
     let node = if excluded.is_none()
@@ -1158,6 +1177,11 @@ fn qsearch(
                 return Some(value);
             }
         }
+    }
+    // A stand-pat or table cutoff already proves the requested bound.
+    // In check the tactical picker searches every legal evasion.
+    if position.checkers() == 0 && position.mate_in_one().is_some() {
+        return Some(VALUE_WIN);
     }
     let parent = std::mem::take(&mut keeper.visited);
     let result = quiescence_moves(
@@ -1768,9 +1792,9 @@ mod tests {
     }
 
     #[test]
-    fn late_quiet_pruning_keeps_a_mating_check() {
+    fn mate_in_one_precedes_quiet_pruning() {
         // The king covers A7 and B7, and the knight on D7 covers B8.
-        // D5C7 mates after the quiet king moves exhaust the limit.
+        // D5C7 mates even though quiet king moves come first in move order.
         let mut p: Position = "k7/3N4/1K6/3N4/8/8/8/8 b - 0 0".parse().unwrap();
         let original = p.clone();
         let node = Node {
@@ -1780,11 +1804,45 @@ mod tests {
             pv: &[],
         };
         let mut context = training_context(1000, &HYBRID);
-        let score =
-            search_node(&mut p, 15000, 15001, node, &mut context, &mut Line::new()).unwrap();
+        let mut line = Line::new();
+        let score = search_node(&mut p, 15000, 15001, node, &mut context, &mut line).unwrap();
+        assert_eq!(score, VALUE_WIN);
+        assert_eq!(line.as_slice(), &[p.read_move("D5C7".into()).unwrap()]);
+        assert_eq!(context.timer.nodes, 1);
+        assert!(p == original);
+
+        // A table hit bypasses the mate probe. Late quiet pruning must
+        // still keep the mating check after the quiet limit is exhausted.
+        let mut context = training_context(1000, &HYBRID);
+        let (key, history) = p.table_keys();
+        let quiet = p.read_move("B6A5".into()).unwrap();
+        context
+            .table
+            .store(Entry::new(key, history, 0, quiet, 0, -1, 1));
+        let score = search_node(&mut p, 15000, 15001, node, &mut context, &mut line).unwrap();
         assert_eq!(score, VALUE_WIN);
         assert_eq!(context.timer.nodes, 4);
         assert!(p == original);
+    }
+
+    #[test]
+    fn archer_drop_mates_at_the_horizon_and_takes_priority_at_root() {
+        // After move 604 the static score favors White, but Black can mate
+        // with a loaded archer. A longer win has the same terminal score.
+        let mut p: Position = "7R/4g3/H4H2/1h6/3lL3/2H3B1/4k3/P1Hr4 b RA2l6h3g3n4a 1 0"
+            .parse()
+            .unwrap();
+        let mut timer = TimeKeeper::new(Duration::MAX, &HYBRID);
+        assert_eq!(
+            qsearch(&mut p, -VALUE_INF, VALUE_INF, 0, 0, &mut timer),
+            Some(VALUE_WIN)
+        );
+        assert_eq!(timer.nodes, 1);
+        let info = search_nodes(&mut p, 1, &HYBRID).unwrap();
+        assert_eq!(info.value, VALUE_WIN);
+        p.do_move(info.mv, None);
+        assert_ne!(p.checkers(), 0);
+        assert!(p.playable_moves().is_empty());
     }
 
     #[test]
