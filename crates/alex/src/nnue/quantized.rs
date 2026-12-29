@@ -1,5 +1,5 @@
 //! ALXNNUE2. Embeddings use Q12, dense weights Q8 and activations 0..255.
-use super::{Side, INPUTS, WORDS};
+use super::{geometry, Side, INPUTS, WORDS};
 use std::io::{Cursor, Read};
 
 const CROWN_ROWS: usize = INPUTS + 8 * 1344 + 20 * 225;
@@ -90,7 +90,9 @@ fn nonlinear(z: [i32; 32]) -> [u8; 64] {
 pub(super) struct Model {
     stage: u32,
     scale: f32,
-    rows: Vec<[i16; FT]>,
+    width: usize,
+    rows: Vec<i16>,
+    royal: Vec<[i16; 32]>,
     bias: [i32; FT],
     first: Dense<32>,
     second: Dense<32>,
@@ -102,22 +104,33 @@ impl Model {
         let mut r = Cursor::new(data);
         let stage = u32::from_le_bytes(bytes(&mut r)?);
         let scale = f32::from_le_bytes(bytes(&mut r)?);
-        if stage > 2 || !(0.0..=1e6).contains(&scale) || scale == 0.0 {
+        if stage > 3 || !(0.0..=1e6).contains(&scale) || scale == 0.0 {
             return Err("Invalid NNUE2 header");
         }
         let count = if stage >= 2 { CROWN_ROWS } else { INPUTS };
-        let mut rows = Vec::with_capacity(count + 1);
-        for _ in 0..=count {
-            let mut row = [0; FT];
-            for w in &mut row {
-                *w = i16::from_le_bytes(bytes(&mut r)?);
-            }
-            rows.push(row);
+        let width = if stage >= 3 { 448 } else { FT };
+        let rows = (0..count * width)
+            .map(|_| Ok(i16::from_le_bytes(bytes(&mut r)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let mut bias = [0; FT];
+        for v in &mut bias[..width] {
+            *v = i16::from_le_bytes(bytes(&mut r)?) as i32;
         }
-        let bias = rows.pop().unwrap().map(i32::from);
+        let mut royal = Vec::new();
+        if stage >= 3 {
+            for _ in 0..geometry::ROYAL_ROWS {
+                let mut row = [0; 32];
+                for w in &mut row {
+                    *w = i16::from_le_bytes(bytes(&mut r)?);
+                }
+                royal.push(row);
+            }
+        }
         let net = Self {
             stage,
             scale,
+            width,
+            royal,
             rows,
             bias,
             first: Dense::read(&mut r, if stage == 0 { 2 * FT } else { FT })?,
@@ -196,7 +209,11 @@ impl Accumulator<'_> {
                     let sign = if bits & (1 << j) != 0 { 1 } else { -1 };
                     let idx = i * 64 + j;
                     let mut add = |row: usize| {
-                        for (v, w) in sum.iter_mut().zip(&self.net.rows[row]) {
+                        let width = self.net.width;
+                        for (v, w) in sum
+                            .iter_mut()
+                            .zip(&self.net.rows[row * width..(row + 1) * width])
+                        {
                             *v += sign * i32::from(*w);
                         }
                     };
@@ -211,6 +228,20 @@ impl Accumulator<'_> {
                 }
             }
             *active = next;
+            if self.net.stage >= 3 {
+                let extra = geometry::encode(indices)?;
+                let local = &mut sum[self.net.width..];
+                local.fill(0);
+                for (dst, group) in local.chunks_exact_mut(32).zip(extra[..20].chunks_exact(10)) {
+                    for &i in group {
+                        if let Some(row) = self.net.royal.get(i as usize) {
+                            for (v, &w) in dst.iter_mut().zip(row) {
+                                *v += i32::from(w);
+                            }
+                        }
+                    }
+                }
+            }
             for (out, &v) in view.iter_mut().zip(sum.iter()) {
                 *out = ((v.clamp(0, Q) * 255 + Q / 2) / Q) as u8;
             }
@@ -218,7 +249,14 @@ impl Accumulator<'_> {
         if self.net.stage != 0 {
             let mut paired = [0; FT];
             for (src, dst) in input.chunks_exact(FT).zip(paired.chunks_exact_mut(FT / 2)) {
-                pair(src, dst);
+                let width = self.net.width;
+                pair(&src[..width], &mut dst[..width / 2]);
+                for (a, b) in src[width..]
+                    .chunks_exact(32)
+                    .zip(dst[width / 2..].chunks_exact_mut(16))
+                {
+                    pair(a, b);
+                }
             }
             let z = self.net.first.apply(&paired);
             let a = nonlinear(z);

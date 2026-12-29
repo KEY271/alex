@@ -187,6 +187,7 @@ impl LegacyAccumulator<'_> {
     }
 }
 
+pub mod geometry;
 mod quantized;
 
 enum Model {

@@ -1,6 +1,9 @@
 """Integer NNUE training with straight-through rounding and exact export."""
 
 import struct
+import subprocess
+
+import numpy as np
 
 import torch
 from torch import nn
@@ -9,8 +12,21 @@ from torch.nn import functional as F
 FT = 512
 Q = 4096
 DENSE = 256 * 255
-STAGES = ["wide", "pair", "crown"]
+STAGES = ["wide", "pair", "crown", "royal"]
+ROYAL_ROWS = 587
 CROWN_ROWS = 1478 + 8 * 1344 + 20 * 225
+
+
+def prepare(x, trainer):
+    """Reuse Rust geometry for training on existing Stage 5 sparse records."""
+    rows = []
+    for batch in x.split(16384):
+        data = batch.numpy().astype("<u2").tobytes()
+        raw = subprocess.run([trainer, "geometry"], input=data, stdout=subprocess.PIPE,
+                             check=True).stdout
+        local = np.frombuffer(raw, dtype="<u2").reshape(len(batch), 2, 20)
+        rows.append(torch.cat([batch, torch.from_numpy(local.astype(np.int32))], -1))
+    return torch.cat(rows)
 
 
 def crown_features(x):
@@ -58,14 +74,17 @@ class IntegerNetwork(nn.Module):
     def __init__(self, stage):
         super().__init__()
         self.stage = STAGES.index(stage)
-        self.feature = nn.Parameter(torch.randn(CROWN_ROWS if self.stage >= 2 else 1478, FT) * 0.01)
-        self.common = nn.Parameter(torch.randn(32, FT) * 0.01)
+        self.width = 448 if self.stage >= 3 else FT
+        if self.stage >= 3:
+            self.royal = nn.Parameter(torch.randn(ROYAL_ROWS, 32) * 0.01)
+        self.feature = nn.Parameter(torch.randn(CROWN_ROWS if self.stage >= 2 else 1478, self.width) * 0.01)
+        self.common = nn.Parameter(torch.randn(32, self.width) * 0.01)
         groups = [i // 64 for i in range(1280)]
         for side in range(2):
             for kind, count in enumerate([8, 8, 4, 4, 4, 4]):
                 groups.extend([20 + side * 6 + kind] * count)
         self.register_buffer("groups", torch.tensor(groups))
-        self.bias = nn.Parameter(torch.zeros(FT))
+        self.bias = nn.Parameter(torch.zeros(self.width))
         inputs, hidden, outputs = (512, 64, 128) if self.stage else (1024, 32, 32)
         self.layers = nn.ModuleList([nn.Linear(inputs, 32), nn.Linear(hidden, 32),
                                      nn.Linear(outputs, 1)])
@@ -80,6 +99,9 @@ class IntegerNetwork(nn.Module):
         return F.linear(x, w, b)
 
     def forward(self, x):
+        if self.stage >= 3:
+            local = x[..., 40:60].reshape(-1, 10)
+            x = x[..., :40]
         if self.stage >= 2:
             x = crown_features(x)
         w = self.embedding()
@@ -87,7 +109,12 @@ class IntegerNetwork(nn.Module):
                                padding_idx=len(w)) + weight(self.bias, Q, 32767)
         h = activation(sums.clamp(0, Q) * 255, Q)
         if self.stage:
-            z = self.dense(0, pair(h).reshape(-1, FT))
+            parts = [pair(h)]
+            if self.stage >= 3:
+                table = F.pad(weight(self.royal, Q, 32767), (0, 0, 0, 1))
+                safety = F.embedding_bag(local, table, mode="sum", padding_idx=ROYAL_ROWS)
+                parts.append(pair(activation(safety.clamp(0, Q) * 255, Q)).reshape(-1, 32))
+            z = self.dense(0, torch.cat(parts, -1).reshape(-1, FT))
             a = nonlinear(z)
             b = nonlinear(self.dense(1, a))
             skip = z[:, 30] - z[:, 31]
@@ -108,6 +135,8 @@ class IntegerNetwork(nn.Module):
             f.write(struct.pack("<8sIf", b"ALXNNUE2", self.stage, temperature))
             write(self.embedding(), "<i2")
             write(weight(self.bias, Q, 32767), "<i2")
+            if self.stage >= 3:
+                write(weight(self.royal, Q, 32767), "<i2")
             for layer in self.layers:
                 write(weight(layer.weight.T, 256, 127), "i1")
                 write(weight(layer.bias, DENSE, 1 << 27), "<i4")

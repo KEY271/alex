@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 import numpy as np
-from quantized import IntegerNetwork, STAGES
+from quantized import IntegerNetwork, STAGES, prepare
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -105,7 +105,7 @@ def evaluate(net, x, ids):
 def write_reference(path, net, x, val, temperature):
     ids = val[::max(1, len(val) // 256)][:256]
     with path.open("w") as out:
-        for pair, value in zip(x[ids].tolist(), (evaluate(net, x, ids) * temperature).tolist()):
+        for pair, value in zip(x[ids, :, :ACTIVE].tolist(), (evaluate(net, x, ids) * temperature).tolist()):
             inputs = [[i for i in view if i != INPUTS] for view in pair]
             print(json.dumps([*inputs, value]), file=out)
 
@@ -122,6 +122,8 @@ def train(args, dataset=None):
     train = torch.where(valid == 0)[0].to(device)
     val = torch.where(valid == 1)[0].to(device)
     test_result = torch.where((valid == 1) & (limit == 0))[0].to(device)
+    if args.arch == "royal":
+        x = prepare(x, args.trainer)
     x = x.to(device)
     _, result, score, _, static, limit = stats.to(device)
     print(f"Device {device}, batch size {args.batch_size}", flush=True)
@@ -144,7 +146,7 @@ def train(args, dataset=None):
         for idx in train[torch.randperm(len(train), device=device)].split(args.batch_size):
             opt.zero_grad(set_to_none=True)
             inputs = x[idx]
-            if args.mirror:
+            if args.mirror and args.arch in ("legacy", "wide", "pair"):
                 flip = torch.rand(len(idx), 1, 1, device=device) < 0.5
                 inputs = torch.where(flip, mirror_files(inputs), inputs)
             loss = F.binary_cross_entropy_with_logits(net(inputs), y[idx])
@@ -185,6 +187,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--trainer", type=Path, default=Path("target/release/alex-trainer"))
     parser.add_argument("--arch", choices=["legacy", *STAGES], default="legacy")
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu",
                         help="Use cuda for ROCm and NVIDIA GPUs")

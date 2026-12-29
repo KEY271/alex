@@ -1,4 +1,5 @@
 mod dataset;
+mod geometry;
 
 use alex::{
     eval::{Evaluator, DEFAULT, STAGE3},
@@ -179,6 +180,9 @@ fn check(path: &str, reference: &str) -> Result<(), Box<dyn Error>> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
+    if args == ["geometry"] {
+        return geometry::convert();
+    }
     if args.len() == 3 && args[0] == "check" {
         return check(&args[1], &args[2]);
     }

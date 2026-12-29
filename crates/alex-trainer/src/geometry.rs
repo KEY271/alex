@@ -1,0 +1,23 @@
+//! Convert a stream of little-endian, padded 40-index views to local features.
+use alex::nnue::{geometry, INPUTS};
+use std::io::{self, BufWriter, Read, Write};
+
+pub fn convert() -> Result<(), Box<dyn std::error::Error>> {
+    let mut input = io::stdin().lock();
+    let mut output = BufWriter::new(io::stdout().lock());
+    let mut row = [0; 80];
+    while input.read(&mut row[..1])? != 0 {
+        input.read_exact(&mut row[1..])?;
+        let view: [usize; 40] =
+            std::array::from_fn(|i| u16::from_le_bytes([row[i * 2], row[i * 2 + 1]]) as usize);
+        let n = view.iter().position(|&i| i == INPUTS).unwrap_or(40);
+        if view[..n].iter().any(|&i| i >= INPUTS) || view[n..].iter().any(|&i| i != INPUTS) {
+            return Err("Malformed feature row".into());
+        }
+        for i in geometry::encode(&view[..n])? {
+            output.write_all(&i.to_le_bytes())?;
+        }
+    }
+    output.flush()?;
+    Ok(())
+}
