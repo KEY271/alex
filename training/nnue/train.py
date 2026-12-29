@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+from quantized import IntegerNetwork, STAGES
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -131,10 +132,10 @@ def train(args, dataset=None):
     temperature = args.temperature
     teacher = torch.sigmoid(score / temperature)
     y = torch.where(limit.bool(), teacher, torch.lerp(result, teacher, args.mix))
-    net = Network().to(device)
+    net = (Network() if args.arch == "legacy" else IntegerNetwork(args.arch)).to(device)
     opt = torch.optim.AdamW([
         {"params": [net.feature], "lr": args.feature_lr},
-        {"params": [net.common, net.bias, *net.layers.parameters()], "lr": 0.002}
+        {"params": [p for p in net.parameters() if p is not net.feature], "lr": 0.002}
     ])
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(opt, args.epochs, eta_min=0.00005)
     best, best_epoch = math.inf, 0
@@ -184,6 +185,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--arch", choices=["legacy", *STAGES], default="legacy")
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu",
                         help="Use cuda for ROCm and NVIDIA GPUs")
     parser.add_argument("--batch-size", type=int, default=BATCH)

@@ -75,7 +75,7 @@ impl<const IN: usize, const OUT: usize> Layer<IN, OUT> {
 }
 
 /// Floating-point network. The first layer is shared by both views.
-pub struct Network {
+struct Legacy {
     scale: f32,
     embedding: Vec<[f32; WIDTH]>,
     bias: [f32; WIDTH],
@@ -84,9 +84,9 @@ pub struct Network {
     output: Layer<HIDDEN, 1>,
 }
 
-impl Network {
+impl Legacy {
     /// Load an ALXNNUE1 file produced by training/nnue/train.py.
-    pub fn load(bytes: &[u8]) -> Result<Self, &'static str> {
+    fn load(bytes: &[u8]) -> Result<Self, &'static str> {
         const FLOATS: usize = 1
             + (INPUTS + 1) * WIDTH
             + (2 * WIDTH + 1) * HIDDEN
@@ -125,29 +125,25 @@ impl Network {
         self.output.apply(&h)[0] * self.scale
     }
 
-    pub fn accumulator(&self) -> Accumulator<'_> {
-        Accumulator {
+    fn accumulator(&self) -> LegacyAccumulator<'_> {
+        LegacyAccumulator {
             net: self,
             active: [[0; WORDS]; 2],
             sums: [self.bias.map(f64::from); 2],
         }
-    }
-
-    pub fn evaluate(&self, p: &Position) -> Value {
-        self.accumulator().evaluate(p)
     }
 }
 
 /// Search-local first-layer sums, indexed by absolute color. Diffing the active
 /// sets also handles undo and skipped evaluations in check. Accumulate in f64
 /// to avoid drift during long sequences of floating-point additions/removals.
-pub struct Accumulator<'a> {
-    net: &'a Network,
+struct LegacyAccumulator<'a> {
+    net: &'a Legacy,
     active: [[u64; WORDS]; 2],
     sums: [[f64; WIDTH]; 2],
 }
 
-impl Accumulator<'_> {
+impl LegacyAccumulator<'_> {
     fn update(&mut self, side: Side, visit: impl FnOnce(&mut dyn FnMut(usize, usize))) -> f32 {
         let mut next = [[0u64; WORDS]; 2];
         visit(&mut |a, b| {
@@ -179,7 +175,7 @@ impl Accumulator<'_> {
     }
 
     /// Compare unrounded incremental inference with the trainer on sparse inputs.
-    pub fn predict(&mut self, us: &[usize], them: &[usize]) -> Result<f32, &'static str> {
+    fn predict(&mut self, us: &[usize], them: &[usize]) -> Result<f32, &'static str> {
         if us.len() != them.len() || us.iter().chain(them).any(|&i| i >= INPUTS) {
             return Err("Invalid sparse inputs");
         }
@@ -189,9 +185,69 @@ impl Accumulator<'_> {
             }
         }))
     }
+}
+
+mod quantized;
+
+enum Model {
+    Legacy(Box<Legacy>),
+    Integer(quantized::Model),
+}
+
+pub struct Network(Model);
+
+impl Network {
+    pub fn load(bytes: &[u8]) -> Result<Self, &'static str> {
+        Ok(Self(if bytes.starts_with(b"ALXNNUE2") {
+            Model::Integer(quantized::Model::load(&bytes[8..])?)
+        } else {
+            Model::Legacy(Box::new(Legacy::load(bytes)?))
+        }))
+    }
+
+    pub fn accumulator(&self) -> Accumulator<'_> {
+        Accumulator(match &self.0 {
+            Model::Legacy(net) => State::Legacy(net.accumulator()),
+            Model::Integer(net) => State::Integer(net.accumulator()),
+        })
+    }
+
+    pub fn evaluate(&self, p: &Position) -> Value {
+        self.accumulator().evaluate(p)
+    }
+}
+
+enum State<'a> {
+    Legacy(LegacyAccumulator<'a>),
+    Integer(quantized::Accumulator<'a>),
+}
+
+pub struct Accumulator<'a>(State<'a>);
+
+impl Accumulator<'_> {
+    pub fn predict(&mut self, us: &[usize], them: &[usize]) -> Result<f32, &'static str> {
+        match &mut self.0 {
+            State::Legacy(acc) => acc.predict(us, them),
+            State::Integer(acc) => acc.predict(Side::Black, us, them),
+        }
+    }
 
     pub fn evaluate(&mut self, p: &Position) -> Value {
-        let raw = self.update(p.side, |add| features(p, add));
+        let raw = match &mut self.0 {
+            State::Legacy(acc) => acc.update(p.side, |add| features(p, add)),
+            State::Integer(acc) => {
+                let mut us = [0; 40];
+                let mut them = [0; 40];
+                let mut n = 0;
+                features(p, |a, b| {
+                    us[n] = a;
+                    them[n] = b;
+                    n += 1;
+                });
+                acc.predict(p.side, &us[..n], &them[..n])
+                    .expect("valid position features")
+            }
+        };
         (raw.round() as Value).clamp(1 - VALUE_WIN, VALUE_WIN - 1)
     }
 }
@@ -241,7 +297,7 @@ mod tests {
         use rand::{Rng, SeedableRng};
         use rand_xoshiro::Xoshiro256StarStar;
         let mut rng = Xoshiro256StarStar::seed_from_u64(42);
-        let network = Network {
+        let network = Network(Model::Legacy(Box::new(Legacy {
             scale: 2804.,
             embedding: (0..INPUTS)
                 .map(|_| std::array::from_fn(|_| rng.gen_range(-0.03..0.03)))
@@ -250,7 +306,7 @@ mod tests {
             first: Layer::read(|| rng.gen_range(-0.2..0.2)),
             second: Layer::read(|| rng.gen_range(-0.2..0.2)),
             output: Layer::read(|| rng.gen_range(-0.2..0.2)),
-        };
+        })));
         let mut acc = network.accumulator();
         let mut p: Position = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0"
             .parse()

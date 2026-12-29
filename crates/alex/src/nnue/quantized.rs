@@ -1,0 +1,147 @@
+//! ALXNNUE2. Embeddings use Q12, dense weights Q8 and activations 0..255.
+use super::{Side, INPUTS, WORDS};
+use std::io::{Cursor, Read};
+
+const FT: usize = 512;
+const Q: i32 = 4096;
+const DENSE: i32 = 256 * 255;
+type Result<T> = std::result::Result<T, &'static str>;
+
+fn bytes<const N: usize>(r: &mut Cursor<&[u8]>) -> Result<[u8; N]> {
+    let mut data = [0; N];
+    r.read_exact(&mut data).map_err(|_| "Truncated NNUE")?;
+    Ok(data)
+}
+
+struct Dense<const N: usize> {
+    weights: Vec<[i8; N]>,
+    bias: [i32; N],
+}
+
+impl<const N: usize> Dense<N> {
+    fn read(r: &mut Cursor<&[u8]>, inputs: usize) -> Result<Self> {
+        let mut weights = Vec::with_capacity(inputs);
+        for _ in 0..inputs {
+            weights.push(bytes(r)?.map(|b| b as i8));
+        }
+        let mut bias = [0; N];
+        for b in &mut bias {
+            *b = i32::from_le_bytes(bytes(r)?);
+            // Even 1024 full-scale products add less than 2^25.
+            if b.unsigned_abs() > 1 << 27 {
+                return Err("Invalid dense bias");
+            }
+        }
+        Ok(Self { weights, bias })
+    }
+
+    fn apply(&self, x: &[u8]) -> [i32; N] {
+        debug_assert_eq!(x.len(), self.weights.len());
+        let mut out = self.bias;
+        for (&a, row) in x.iter().zip(&self.weights) {
+            if a != 0 {
+                for j in 0..N {
+                    out[j] += i32::from(a) * i32::from(row[j]);
+                }
+            }
+        }
+        out
+    }
+}
+
+fn activate(v: i32) -> u8 {
+    ((v.clamp(0, DENSE) + 128) / 256) as u8
+}
+
+pub(super) struct Model {
+    scale: f32,
+    rows: Vec<[i16; FT]>,
+    bias: [i32; FT],
+    first: Dense<32>,
+    second: Dense<32>,
+    output: Dense<1>,
+}
+
+impl Model {
+    pub(super) fn load(data: &[u8]) -> Result<Self> {
+        let mut r = Cursor::new(data);
+        let stage = u32::from_le_bytes(bytes(&mut r)?);
+        let scale = f32::from_le_bytes(bytes(&mut r)?);
+        if stage != 0 || !(0.0..=1e6).contains(&scale) || scale == 0.0 {
+            return Err("Invalid NNUE2 header");
+        }
+        let mut rows = Vec::with_capacity(INPUTS);
+        for _ in 0..=INPUTS {
+            let mut row = [0; FT];
+            for w in &mut row {
+                *w = i16::from_le_bytes(bytes(&mut r)?);
+            }
+            rows.push(row);
+        }
+        let bias = rows.pop().unwrap().map(i32::from);
+        let net = Self {
+            scale,
+            rows,
+            bias,
+            first: Dense::read(&mut r, 2 * FT)?,
+            second: Dense::read(&mut r, 32)?,
+            output: Dense::read(&mut r, 32)?,
+        };
+        if r.position() != data.len() as u64 {
+            return Err("Trailing NNUE data");
+        }
+        Ok(net)
+    }
+
+    pub(super) fn accumulator(&self) -> Accumulator<'_> {
+        Accumulator {
+            net: self,
+            active: [[0; WORDS]; 2],
+            sums: [self.bias; 2],
+        }
+    }
+}
+
+pub(super) struct Accumulator<'a> {
+    net: &'a Model,
+    active: [[u64; WORDS]; 2],
+    sums: [[i32; FT]; 2],
+}
+
+impl Accumulator<'_> {
+    pub(super) fn predict(&mut self, side: Side, us: &[usize], them: &[usize]) -> Result<f32> {
+        if us.len() != them.len() || us.len() > 40 || us.iter().chain(them).any(|&i| i >= INPUTS) {
+            return Err("Invalid sparse inputs");
+        }
+        let mut input = [0; FT * 2];
+        for ((color, indices), view) in [(side, us), (!side, them)]
+            .into_iter()
+            .zip(input.chunks_exact_mut(FT))
+        {
+            let mut next = [0u64; WORDS];
+            for &i in indices {
+                next[i / 64] |= 1 << (i % 64);
+            }
+            let sum = &mut self.sums[color as usize];
+            let active = &mut self.active[color as usize];
+            for (i, &bits) in next.iter().enumerate() {
+                let mut diff = bits ^ active[i];
+                while diff != 0 {
+                    let j = diff.trailing_zeros() as usize;
+                    let sign = if bits & (1 << j) != 0 { 1 } else { -1 };
+                    for (v, w) in sum.iter_mut().zip(&self.net.rows[i * 64 + j]) {
+                        *v += sign * i32::from(*w);
+                    }
+                    diff &= diff - 1;
+                }
+            }
+            *active = next;
+            for (out, &v) in view.iter_mut().zip(sum.iter()) {
+                *out = ((v.clamp(0, Q) * 255 + Q / 2) / Q) as u8;
+            }
+        }
+        let a = self.net.first.apply(&input).map(activate);
+        let b = self.net.second.apply(&a).map(activate);
+        Ok(self.net.output.apply(&b)[0] as f32 / DENSE as f32 * self.net.scale)
+    }
+}

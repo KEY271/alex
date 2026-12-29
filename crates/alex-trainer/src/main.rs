@@ -149,7 +149,7 @@ fn play(seed: u64, nodes: u64, black: &Evaluator, white: &Evaluator, diversify: 
 
 fn model(path: &str) -> Result<Evaluator, Box<dyn Error>> {
     let data = fs::read(path)?;
-    if data.starts_with(b"ALXNNUE1") {
+    if data.starts_with(b"ALXNNUE") {
         Ok(Evaluator::Neural(Box::new(Network::load(&data)?)))
     } else {
         Ok(Evaluator::new(serde_json::from_slice(&data)?))
