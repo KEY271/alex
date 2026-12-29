@@ -1,118 +1,49 @@
-# Timed search regression
+# 探索の検証
 
-The [search diagnostics](architecture.md#search-diagnostics) showed a smaller tree after the changes from `e9a4c2f` to `929d6b6`. A prior 20 ms match gave `929d6b6` only 32.5% against `e9a4c2f` over 200 games. The tests below isolate the regression and check the fix in `cdbef9a`.
+## 合法手と手順数
 
-## Match design
+`cargo test --release -p alex --test legal_moves` で、固定局面と乱数シードを固定した対局について、合法手の漏れ・余分な手・重複を[独立した実装](../crates/alex/tests/legal_moves.rs)と照合します。
 
-Each player used its revision's single-threaded release search, the same embedded Stage 5 hybrid evaluator and the same nominal time per move. Main table setup was outside the engine clock. Timings vary with scheduling and clock polling. The initial screen ran up to seven games concurrently and later matches ran up to six.
+`cargo run --release --bin alex-cli` で CLI を起動し、次を順に入力します。
 
-Each seed generated eight uniformly random legal plies with the [trainer's opening procedure](training.md). Both players received the entire history. Each opening was played twice with reversed colors. Games ended on immobility or repetition, including perpetual check. Unfinished games drew at 1,000 plies. If depth one did not finish, the harness chose the best one-ply static hybrid move outside the clock, using the same fallback for both sides.
+```text
+position startpos moves
+perft 1
+perft 2
+perft 3
+go 5 stats
+```
 
-Scores count draws as half. Each 95% interval uses a two-sided Student t critical value and the standard error of opening-pair averages. Tests use the two-sided exact sign-flip distribution over pairs. Intervals and tests are per comparison. The first ten comparisons share openings and are exploratory. Their scores cannot be added together.
+初期局面からの手順数は深さ 1 で **16**、深さ 2 で **256**、深さ 3 で **4,918** です。`perft 1 debug` で候補を列挙できます。
 
-## Successive changes
+探索と `perft` が使う `GenType::Legal` は、CLI や API で入力できる譲位単独の手を含みません。王手中は譲位を伴う合法手をすべて調べます。王手がないときは、同じ手を譲位なしで指すと自分の王冠が攻撃される場合に限り譲位を調べます。
 
-Each candidate faced the preceding row at 20 ms on seeds 730000–730019. The first opponent was `e9a4c2f`.
+## 探索結果の読み方
 
-| Candidate | Change | W / D / L | Score |
-|---|---|---:|---:|
-| `73bb862` | Counters | 15 / 3 / 22 | 41.25% |
-| `85770cd` | Stronger late move reductions | 15 / 5 / 20 | 43.75% |
-| `d5ffc46` | Improving and predicted cut nodes | 19 / 4 / 17 | 52.50% |
-| `0b23f64` | Cross-history bound reuse | 20 / 4 / 16 | 55.00% |
-| `c0eae67` | Quiescence table and material pruning | 11 / 3 / 26 | 31.25% |
-| `fc86c63` | Normal search SEE | 20 / 4 / 16 | 55.00% |
-| `1c97a6d` | Correction history | 14 / 4 / 22 | 40.00% |
-| `d8efc5e` | Internal iterative reductions | 21 / 5 / 14 | 58.75% |
-| `af0a7af` | ProbCut | 12 / 11 / 17 | 43.75% |
-| `3ca4859` | Singular extension | 16 / 7 / 17 | 48.75% |
+`go 5 stats` は 5 秒間探索し、`info stats` に JSON で統計を出力します。[解析 API](architecture.md) でも同じ統計を取得できます。
 
-The final reporting change in `929d6b6` computes rates after search. At 10,000 nodes on 187 positions, both reporting changes matched their respective predecessors on the selected move, score, depth, selective depth, nodes and root lines. Small timed matches can yield uneven scores even with the same search decisions at a fixed node budget.
+| 項目 | 意味 |
+|---|---|
+| `depth` / `seldepth` | 最後に完了した反復の深さ / その反復で静止探索を含めて到達した最大の深さ |
+| `iterations` | 各反復の深さ、再探索を含む訪問ノード数、累計ノード数 |
+| `nodes` / `nps` | 中断した探索を含む総訪問ノード数 / 1 秒あたりの訪問ノード数 |
+| `time`（CLI）/ `elapsed_ms`（API） | 評価関数と探索テーブルの初期化を除いた経過時間（ミリ秒） |
+| `hashfull` | 置換表の使用率（千分率） |
+| `stats` / `rates` | 各処理の回数 / 比率（0〜1、分母が 0 なら `null`） |
 
-## Single-change tests
+置換表による打ち切りは通常探索で `tt_cutoffs / tt_probes`、静止探索で `qtt_cutoffs / qtt_probes` を見ます。深さを減らした探索の再検証率は `lmr_researches / lmr_probes`、探索窓を広げた割合は `(fail_low + fail_high) / aspiration_attempts` です。
 
-Each temporary build changed only one feature of `929d6b6` and played against that revision at 20 ms on seeds 740000–740039.
+## 探索の仕組み
 
-| Change | W / D / L | Score | 95% interval |
-|---|---:|---:|---:|
-| Remove the quiescence material margin | 52 / 5 / 23 | 68.1% | 60.4–75.8% |
-| Disable the quiescence bound table | 42 / 5 / 33 | 55.6% | 45.0–66.3% |
-| Restore the earlier quiet reduction schedule | 33 / 7 / 40 | 45.6% | 36.1–55.2% |
+[探索本体](../crates/alex/src/search.rs)は反復深化と αβ 探索を使います。時間切れになると局面を巻き戻し、最後に完了した反復の結果を返します。
 
-Only the first comparison clearly supported a change. The margin assumed that twice the victim's value plus 240 bounded the gain from a capture. The regression test `scouts_keep_captures_with_large_neural_gains` uses a position from seed 710002 after nine plies. White can take heavy infantry with `B8C6`. Stand pat scores −3,891. The old ceiling is −3,251, yet full-window quiescence scores −2,755. A scout at the ceiling missed the capture. The fix uses the opponent's actual stand-pat score outside check, after testing repetition and before probing the quiescence table.
+- **探索窓**　深さ 4 から前回の評価値を中心に ±80 で始め、範囲を外れた側を広げます。最初の手は通常の窓、以降は幅 1 の窓で調べ、必要に応じて再探索します。
+- **枝刈りと深さの調整**　王手、王手回避、駒取り、譲位を除く手は、探索順が遅いほど浅く調べます。評価値が α を超えた場合は元の深さで再検証します。逆方向の無益枝刈りでは、残り 1 手あたり 220 点を基準に、局面の改善や打ち切りの予測に応じて 40 点増減します。
+- **静止探索**　深さの上限では駒取りや王手回避を調べます。駒の価値だけでは NNUE の評価値の変化に上限を置けないため、駒取り後に相手が王手を受けていなければ、相手側の静的評価値で打ち切りを判定します。
+- **千日手と置換表**　[局面キー](../crates/alex/src/zobrist.rs)には盤面、手番、持ち駒、譲位回数を含めます。置換表を引く前に[千日手](rules.md)を判定します。探索開始局面より後の局面同士に限り、2 回目の出現で繰り返しを打ち切ります。MFEN だけを指定すると、それ以前の履歴は引き継がれません。
 
-A diagnostic sampled every fifth position starting after four plies in the prior 200 games. It retained 6,917 cases outside check with a nonterminal improvement from a capture and completed probes within 20,000 nodes each. For full-window quiescence value V, a scout at [V−1, V] should reach V. The old search missed 2,269 cases, the material rule alone missed 2,222 and SEE alone missed 152. The fix reduced misses to 152. With both rules disabled there were zero misses. This deliberately challenging threshold tests consistency with quiescence, not the frequency of errors in live play.
+## 棋力の比較
 
-## Held-out games
+探索量は複数の局面で、同じ深さまで完了した時点の累計ノード数を比べます。ノード数や再探索の減少だけでは棋力の向上は判断できません。
 
-The fixed revision `cdbef9a` played both opponents on the same fresh openings within each clock. The 20 ms run used seeds 750000–750079 and the 100 ms run used seeds 760000–760023.
-
-| Time per move | Opponent | W / D / L | Score | 95% interval | Paired p |
-|---|---|---:|---:|---:|---:|
-| 20 ms | Before fix `929d6b6` | 110 / 12 / 38 | 72.5% | 65.9–79.1% | <0.000001 |
-| 20 ms | Original `e9a4c2f` | 75 / 12 / 73 | 50.6% | 44.0–57.2% | 0.93 |
-| 100 ms | Before fix `929d6b6` | 27 / 3 / 18 | 59.4% | 47.0–71.8% | 0.18 |
-| 100 ms | Original `e9a4c2f` | 23 / 3 / 22 | 51.0% | 35.3–66.8% | 1.00 |
-
-The clearest gain is at 20 ms against the pre-fix build. Mean completed depth fell from 4.04 to 3.88 in that match. The fixed engine and its opponent averaged 20.52 and 20.56 ms respectively on completed searches. The fallback ran 83 times in 32,536 turns for the fixed build and 124 times in 32,500 turns for its opponent. In the 19 pairs with no fallback on either side, the fixed build scored 71.1%. This subset depends on search behavior and is descriptive only.
-
-The 100 ms comparisons have wide intervals. These games do not establish superiority over the original engine or predict strength at multi-second clocks. All 1,056 games (458,396 plies) replayed successfully under the original revision's rules, including terminal results.
-
-## Hybrid search parameters
-
-The next experiment used `cdbef9a` as the reference. It kept the evaluator and network fixed. The first phase used positions from the 320 games at 20 ms above. Sample plies 8, 40, 100, 180, 300, 500 and 720, adding the zero-based game index modulo 17 to each ply. Replay all earlier moves to preserve history.
-
-### Calibration
-
-An 80,000-node search yielded 1,548 distinct position keys with a completed iteration. In the 1,526 cases with a nonterminal depth-four result, the median absolute score change from depth three was 74 points and the 90th percentile was 229. The old aspiration window had a half-width of 80. Including retries, 6,386 of 13,142 completed window attempts failed.
-
-Fresh scout searches at reduced and nominal depth also tested late move reductions. With a one-ply reduction, 183 of 7,688 replayed fail-lows exceeded alpha at nominal depth. With a two-ply reduction, 226 of 6,647 did. Each replay had up to 5,000 nodes with the same window and history but fresh tables and ordering. These counts measure disagreement between two selective searches.
-
-The first 100 games supplied 491 cases for 40 profiles at 10,000 nodes. The sweep varied 17 settings individually across aspiration, reverse and quiet futility, quiet move limits, late move reductions, ProbCut, SEE, internal iterative reductions, singular extension and correction history. The next 100 games supplied 481 cases for 22 combinations at 12,000 nodes. On disputed moves in these two sets, a separate 40,000-node search evaluated each proposed continuation. Several deeper pruning settings rarely affected a decision at these budgets.
-
-The last 120 games supplied 581 cases for a 40,000-node comparison. The table shows failed attempts divided by all completed aspiration attempts, mean completed depth, and moves matching the reference at 80,000 nodes. Agreement favors settings similar to the reference. The last column comes from separate exploratory matches against `cdbef9a` at 20 ms using the same 32 openings for every candidate (seeds 810000–810031).
-
-| Half-width | Reverse futility per ply | Failed attempts | Depth | Moves matching | W / D / L | Score |
-|---:|---:|---:|---:|---:|---:|---:|
-| 80 | 220 | 49.1% | 6.34 | 483 | — | — |
-| 240 | 220 | 10.7% | 6.41 | 434 | 25 / 7 / 32 | 44.5% |
-| 240 | 360 | 13.5% | 6.14 | 403 | 36 / 6 / 22 | 60.9% |
-| 400 | 540 | 3.9% | 5.89 | 399 | 19 / 7 / 38 | 35.2% |
-
-The highest scoring combination, 240 and 360, went into `06db8a6` for hybrid evaluation. The ±40 adjustment for improvement and cut prediction stayed fixed. The classical and raw neural evaluators kept their original margins. On all 581 cases the implementation reproduced the chosen profile's move, score, depth, aspiration counts and LMR counts.
-
-### Reverse futility checks
-
-Sample up to 16 reverse futility cutoffs per reference search, one at each successive 2,500-node threshold starting at zero. At each sample, rerun the scout with that cutoff disabled at the sampled ply. Preserve the position history, previous static comparison, cut prediction, depth and window. Use fresh tables, correction history and ordering, with a limit of 5,000 nodes. All 9,046 probes completed.
-
-Applying the new threshold to the old tree would have avoided 3,359 cutoffs. In 217 of these (6.5%), the replay scored below beta. Among 5,687 retained cutoffs, 117 (2.1%) scored below beta. This indicates where the extra work goes. Changes to ordering and pruning can also change the tree and the final move.
-
-Of the 217 disagreements in the avoided group, 200 occurred with one ply left. A further trial used 360 only at that depth and 220 elsewhere, keeping a half-width of 240. Mean depth recovered to 6.25 on the same 581 positions with a failure rate of 13.6%. It still fell short of the reference depth of 6.34. This exploratory variant did not enter the confirmation matches.
-
-### Independent matches
-
-The selected profile faced `cdbef9a` on seeds 820000–820099 at 20 ms and 830000–830023 at 100 ms. Intervals and p-values use the opening-pair method above. Depth and time averages exclude turns that required a fallback. The candidate appears first in each pair of columns.
-
-| Time | W / D / L | Score | 95% interval | Paired p | Depth | Mean ms | Fallbacks |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| 20 ms | 82 / 26 / 92 | 47.5% | 41.2–53.8% | 0.48 | 3.69 / 3.82 | 20.27 / 20.24 | 141 / 150 |
-| 100 ms | 23 / 1 / 24 | 49.0% | 37.1–60.8% | 1.00 | 5.67 / 5.86 | 100.49 / 100.49 | 1 / 0 |
-
-The exploratory lead did not replicate. Both intervals include 50%. Fewer retries came with a shallower completed search and no demonstrated gain in play, so the per-ply increase was dropped.
-
-### Flat margin follow-up
-
-A second trial kept the 240-point half-width and applied the 360-point margin and its ±40 adjustment once regardless of depth. This gives the same one-ply threshold as the selected profile and prunes more aggressively at two to four plies. At 40,000 nodes the mean depth was 6.336 compared with 6.337 for the reference. Window failures fell to 12.8%. The two engines selected different moves on 130 of 581 positions. The timed implementation reproduced the sweep's move, score, depth, aspiration and LMR counts on all 581 cases.
-
-This follow-up used new seeds 840000–840099 at 20 ms and 850000–850023 at 100 ms, again against `cdbef9a`. Some matches shared CPU time with builds and single-worker diagnostics. Compare the two players within each row. The sets of openings and machine load differ across runs.
-
-| Time | W / D / L | Score | 95% interval | Paired p | Depth | Mean ms | Fallbacks |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| 20 ms | 89 / 21 / 90 | 49.75% | 42.9–56.6% | 1.00 | 3.69 / 3.72 | 20.22 / 20.21 | 127 / 102 |
-| 100 ms | 21 / 3 / 24 | 46.9% | 31.8–61.9% | 0.77 | 6.02 / 5.90 | 100.34 / 100.34 | 5 / 10 |
-
-The flat margin recovered depth at 100 ms without a demonstrated strength gain. The 38 pairs at 20 ms and 21 pairs at 100 ms without any fallback each scored 50%. The small samples allow substantial uncertainty, especially at 100 ms. The tests do not establish strength at longer clocks.
-
-### Decision
-
-Keep the reference half-width of 80 and the reverse futility margin of 220 ±40 per ply. Revision `fd9a197` names the constants and tests the cutoff boundary at depths one through four. It reproduced the reference move, score, depth, window counts and LMR counts in all 581 cases. The reference rules verified every move and result in the 688 new games (305,456 plies). The opening sequences for screening and both follow-ups were distinct from the tuning games and from each other.
+対戦では同じ序盤を履歴ごと渡し、先後を入れ替えて 2 局ずつ指します。引き分けを 0.5 点とし、序盤ごとの平均得点を集計します。調整用と検証用の序盤は分けます。実戦速度の比較では 1 手の制限時間をそろえ、[評価関数の比較](training.md)ではノード数をそろえます。

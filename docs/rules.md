@@ -1,81 +1,65 @@
-# Rules of Macedonian shogi in Alex
+# マケドニア将棋のルール
 
-This guide describes the moves available in the current Alex GUI. The rules have not been checked against the original manga, *Historie*. See [MFEN and move notation](mfen.md) for the symbols used in game records.
+Alex では、相手の**王冠を持つ駒**を詰ませると勝ちです。初めは王が王冠を持ちますが、王子に譲位できるため、王を追い詰めても詰みとは限りません。以下は Alex の実装に基づくルールです。原作との照合はしていません。
 
-## Objective and starting position
+## 初期配置
 
-The goal is to checkmate the opponent's **crowned piece**. Each king starts with the crown. A player can transfer the crown to the prince, so trapping the king alone may be insufficient for checkmate.
-
-Black plays first and starts at the bottom of the 8 × 8 board. Black moves forward toward higher rank numbers, White toward lower ones.
+先手が下側で、先に指します。先手は段の数字が増える方向、後手は減る方向が前です。大文字が先手、小文字が後手、`.` が空きマスです。四隅の弓はそれぞれ矢を 2 本持ち、双方とも持ち駒はありません。
 
 ```text
     A B C D E F G H
- 8  c n g k p g n c  White
+ 8  c n g k p g n c
  7  l l h h h h l l
  6  . . . . . . . .
  5  . . . . . . . .
  4  . . . . . . . .
  3  . . . . . . . .
  2  L L H H H H L L
- 1  C N G P K G N C  Black
+ 1  C N G P K G N C
 ```
 
-Uppercase letters represent Black's pieces, lowercase letters White's, and dots empty squares. Black's king starts on E1 and prince on D1. White's king starts on D8 and prince on E8. Each corner holds an archer with two arrows. Neither player has pieces in hand.
+## 駒の動き
 
-Players take turns moving a piece, dropping a piece from hand, shooting an arrow, returning an arrow, or supplying an archer. Transferring the crown alone does not end the turn.
+相手の駒があるマスに進むとその駒を取ります。味方の駒があるマスには進めません。成りはありません。
 
-## Piece movement
-
-Directions are relative to the player who owns the piece. Moving onto an enemy piece captures it. A friendly piece blocks the destination. There is no promotion.
-
-| Piece | Code | Movement |
+| 駒（盤上の表示） | [MFEN](mfen.md) | 動き |
 |---|---|---|
-| Light infantry | L | One square forward. In enemy territory, also one square to either side. |
-| Heavy infantry | H | Like light infantry, plus two squares forward if the intervening square is empty. Can capture on the second square. |
-| King | K | One square in any of the eight directions. |
-| Prince | P | One square straight forward or along any of the four diagonals. |
-| General | G | One square forward, backward, sideways, or diagonally forward. |
-| Knight | N | Two squares along one axis and one along the other, in any direction. Jumps over intervening pieces. |
-| Archer | A, B, C | One square horizontally or vertically. A loaded archer can also shoot. |
-| Arrow | R | No ordinary move. Can return to a friendly archer. |
+| 軽歩兵（歩） | L | 前に 1 マス。敵陣内からは左右にも 1 マス。 |
+| 重歩兵（重） | H | 軽歩兵の動きに加え、前が空いていれば 2 マス前にも進める。2 マス先の敵駒も取れる。 |
+| 王 | K | 縦・横・斜めに 1 マス。 |
+| 王子（子） | P | 真前か斜め 4 方向に 1 マス。 |
+| 将 | G | 縦・横・斜め前に 1 マス。 |
+| 騎 | N | 縦に 2 マス、横に 1 マス、または縦に 1 マス、横に 2 マスの位置へ跳ぶ。途中の駒は飛び越える。 |
+| 弓・弓1・弓2 | A・B・C | 縦・横に 1 マス。装填した矢も一緒に移動する。 |
+| 矢 | R | 弓に戻すときだけ動かせる。 |
 
-**Enemy territory** consists of the three ranks closest to the opponent, ranks 6–8 for Black and 1–3 for White. The starting square determines whether infantry can move sideways. For example, after Black advances a light infantry piece from C5 to C6, it can move to B6 or D6 on a later turn.
+敵陣は相手側の 3 段（先手から見て 6〜8 段、後手から見て 1〜3 段）です。歩兵が横に動けるかは移動元で決まります。
 
-## Archers and arrows
+## 弓と矢
 
-An archer carries up to two arrows. In the GUI, an archer with no number is empty (A). The numbers 1 and 2 indicate one arrow (B) and two arrows (C). When an archer moves, it carries its loaded arrows with it.
+弓の数字は装填した矢の本数で、無印は 0 本、上限は 2 本です。次の操作はそれぞれ 1 手です。
 
-| Action | Select in the GUI | Result |
-|---|---|---|
-| Shoot | Loaded archer, then target square | The archer stays in place and loses one arrow. A friendly arrow lands on the target square. |
-| Return | Friendly arrow on the board, then friendly archer | The arrow leaves the board and the archer gains one arrow. Any eligible archer can receive it, including one that did not fire it. |
-| Supply | Arrow in hand, then friendly archer | The archer gains one arrow from hand. |
+- **射撃**　弓を動かさず、矢を 1 本放ちます。縦・横・斜めに何マスでも飛ばせます。途中の空きマスに止めるか、最初に当たる敵駒を取ります。着地点には自分の矢が残ります。
+- **回収**　盤上の矢を、縦・横・斜めに遮る駒がない味方の弓に戻します。射撃した弓以外にも戻せます。
+- **補給**　持ち駒の矢を 1 本、盤上の味方の弓に装填します。敵陣内の弓にも補給できます。
 
-Shots and returns travel any distance along a rank, file, or diagonal. The path must be clear. A shot can land on an empty square or capture the first enemy piece along the path. A return or supply requires an archer with room for another arrow.
+## 持ち駒
 
-For example, with a one-arrow archer on A1 and A2 empty, selecting A2 can offer two choices. Moving leaves a one-arrow archer on A2. Shooting leaves an empty archer on A1 and an arrow on A2.
+取った駒は持ち駒になります。ただし、王冠のない王や王子は取られると盤から消えます。弓を取ると、空の弓と装填されていた矢が別々に手に入ります。
 
-## Pieces in hand
+持ち駒は**敵陣以外の空きマス**に打てます。同じ筋に歩を複数置けます。弓を打つときは持ち駒の矢を最大 2 本まで同時に装填できます。矢だけを打つこともできます。
 
-Captured pieces become available to the capturing player. A captured uncrowned king or prince is removed from play and never goes into hand. Capturing a loaded archer gives the player an empty archer and its arrows as separate pieces in hand.
+## 王手と譲位
 
-- Drop a piece on an **empty square outside enemy territory**, ranks 1–5 for Black or 4–8 for White. Multiple light infantry pieces may occupy the same file.
-- When dropping an archer, you can load up to two arrows from hand as part of the drop. This spends the archer and the chosen number of arrows.
-- You can drop an arrow by itself. Supplying an archer already on the board is allowed even in enemy territory.
+王冠を持つ駒に相手の利きが届くと王手です。自分の手を終えた時点で王手が残る手は指せません。
 
-## Check and crown transfers
+譲位は各自 **王 → 王子 → 王の順に最大 2 回**できます。譲位先が盤上にあることが条件です。王冠だけが移り、駒の位置と動き方は変わりません。
 
-A player is in check when the opponent attacks the crowned piece. To escape check, move the crowned piece to safety, capture the attacker, block an archer's shot or a two-square infantry advance, or transfer the crown when possible. You cannot end your turn with your crowned piece under attack.
+GUI では「譲位」を押してから指し手を選びます。「取消」で選び直せます。譲位と指し手を合わせて 1 手とし、**指し終えた局面で新しい王冠が安全か**を判定します。例えば王と王子が同時に攻められていても、譲位と同時に王子を逃がしたり、合駒で守ったりできます。
 
-A crown transfer changes which piece must be protected. Both pieces keep their positions and movement rules. Each side can transfer the crown **at most twice**, from king to prince and then back to king. The recipient must be on the board. Alex treats a combined transfer and move as one action. Only the new crown's safety on the final board matters. Even if both pieces start under attack, the player can transfer and move the new crown, capture an attacker or block an attack in the same turn. For example, losing the prince before the first transfer leaves the crown on the king for the rest of the game.
+CLI と API では、譲位先がすでに安全なら譲位だけを `D` として記録できます。この場合は手番が変わりません。
 
-- **Combined transfer.** Press **譲位** to show moves that leave the new crown safe. Select the piece and destination to commit both actions in one record entry, or press **取消** to cancel the transfer selection.
-- **Standalone transfer.** The CLI and API also accept the older standalone `D` notation when the recipient is already safe. This occupies a separate record entry and keeps the same side to move.
+## 終局
 
-## End of the game
-
-The GUI displays check and the absence of legal moves separately. Both indicators together mean checkmate. In the main search, the engine scores a position with no legal moves as a loss for the side to move even outside check. The game also ends when the same position occurs for the third time, counting the starting position. The board, both hands, side to move and both crown transfer counts must match. The moves between occurrences may differ.
-
-If exactly one player gave check on every one of their turns from the first occurrence through the third, that player loses for perpetual check. Otherwise the result is a draw. The GUI shows the outcome and stops play. You can return to an earlier position to try a different continuation.
-
-For the implementation, see [attack patterns](../crates/alex/src/bitboard.rs), [legal move generation](../crates/alex/src/movegen.rs), [position updates](../crates/alex/src/position.rs), and [standalone crown transfers in the server](../crates/alex-server/src/api.rs).
+- **詰み**　王手がかかり、合法手がない状態です。探索では王手がなくても合法手がなければ手番側の負けとします。
+- **千日手**　開始局面を含め、盤面・双方の持ち駒・手番・双方の譲位回数が同じ局面が 3 回現れると引き分けです。ただし、最初の出現から 3 回目まで片方だけが自分の手番で毎回王手をかけていた場合は、その側の負けです。

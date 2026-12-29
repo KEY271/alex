@@ -1,71 +1,58 @@
-# Training and comparing evaluation weights
+# 評価関数の学習と対戦
 
-The trainer fits the existing 19 evaluation parameters. The GUI and CLI use the [Stage 5 hybrid evaluator](nnue.md#hybrid-evaluation). The pilot weights were an experimental opponent.
+[alex-trainer](../crates/alex-trainer/src/main.rs) で自己対局と対戦を行い、Python で評価関数を学習します。GUI と CLI は [Stage 5 に終盤補正を加えた評価関数](nnue.md)を使います。学習用の `generate`、`diverse`、`label` は補正前の Stage 5 を使います。
 
-The pilot used one arrow per archer. New games use two. See
-[starting positions and compatibility](nnue.md#starting-positions-and-compatibility)
-before reusing existing data.
+## 準備
 
-## Reproduce the pilot
-
-Run from the repository root with stable Rust and Python with NumPy and SciPy. The pilot used NumPy 2.5.3 and SciPy 1.18.1. Generated files live under the ignored `target` directory and will be lost on `cargo clean`.
+Rust 安定版と Python、NumPy を用意します。NNUE の学習には PyTorch、従来型の評価関数の学習には SciPy も必要です。リポジトリのルートで、以下のコマンドを同じシェルから実行します。
 
 ```sh
 cargo build --release --locked -p alex-trainer
-mkdir -p target/pilot
 trainer=target/release/alex-trainer
-out=target/pilot
+out=target/training
+mkdir "$out"
+```
 
-# Games, nodes per move, first seed, workers
-$trainer selfplay 1000 5000 10000 6 > "$out/games.jsonl"
-python training/report.py "$out/games.jsonl"
-$trainer extract "$out/games.jsonl" > "$out/features.jsonl"
+実験ごとに新しい出力先を使います。`target/` 以下は `cargo clean` で消えるため、残すデータは別に保存してください。
+
+**初期配置に注意してください。** 現在は各弓に矢が 2 本あります。学習用の棋譜に `startpos` がない場合は、各弓に矢が 1 本の初期配置で再生します。開始局面を書き換えると棋譜と教師データが対応しなくなります。
+
+## NNUE の学習
+
+`generate` の引数は対局数、1 手のノード数、最初の乱数シード、スレッド数です。`label` で各局面をより多いノード数で探索し、教師データを作ります。学習後は `check` で Rust と PyTorch の推論結果を照合します。
+
+```sh
+"$trainer" generate 1000 5000 130000 6 > "$out/games.jsonl"
+"$trainer" label "$out/games.jsonl" 20000 6 > "$out/rows.jsonl"
+python training/nnue/train.py "$out/rows.jsonl" "$out/model.nnue" \
+    --mirror --feature-lr 0.00015 --check "$out/model.ref"
+"$trainer" check "$out/model.nnue" "$out/model.ref"
+```
+
+- `generate` は初めの 4 手を一様に選び、その後も序盤の一部で探索上位の手から抽選します。序盤の長さや駒の使い方に幅を持たせるには [`diverse`](nnue-v2.md) を使います。
+- `label` は棋譜を再生し、ランダムな序盤、同一局内の重複、王手中の局面、駒取りで評価が大きく変わる局面を除きます。探索が完了しなかった局面と勝敗が確定した局面も除外します。
+- シードが 5 の倍数の対局は検証用です。学習目標は、手番側から見た対局結果と教師の探索値から求めた勝率の平均です。1,000 手で決着しなかった対局では教師の勝率だけを使います。
+
+## 従来型の評価関数の学習
+
+`selfplay` は従来型の評価関数で対局します。`extract` で特徴量を取り出し、[DEFAULT_WEIGHTS](../crates/alex/src/eval.rs) と同じ順序の整数 19 個を JSON に出力します。学習後にもう一度特徴量を抽出して、整数への丸めを含む評価値を検証します。
+
+```sh
+"$trainer" selfplay 1000 5000 10000 6 > "$out/classical.jsonl"
+"$trainer" extract "$out/classical.jsonl" > "$out/features.jsonl"
 python training/train.py "$out/features.jsonl" "$out/weights.json"
-
-# Rescore using both integer evaluation tables
-$trainer extract "$out/games.jsonl" "$out/weights.json" > "$out/verify.jsonl"
+"$trainer" extract "$out/classical.jsonl" "$out/weights.json" > "$out/verify.jsonl"
 python training/train.py "$out/verify.jsonl"
+```
 
-# Opening pairs, nodes per move, first seed, workers, candidate
-$trainer arena 250 5000 20000 6 "$out/weights.json" > "$out/arena.jsonl"
+## 対戦による比較
+
+`arena` の引数は序盤の組数、1 手のノード数、最初のシード、スレッド数、候補モデル、対戦相手です。モデルには NNUE または重みの JSON を指定できます。対戦相手を省略すると従来型の標準評価を使います。
+
+```sh
+"$trainer" arena 250 5000 200000 6 "$out/model.nnue" training/nnue/stage5.nnue \
+    > "$out/arena.jsonl"
 python training/report.py "$out/arena.jsonl"
 ```
 
-Each evaluator allocates about 122 MiB shared across workers. Output order can vary with scheduling. The fit sorts games by seed.
-
-## Protocol
-
-- Start at the standard position and sample eight uniformly random legal moves using the game seed. Each arena seed plays twice with reversed colors. Use a separate range of seeds for matches. The report checks that both games in each pair had the same opening moves.
-- Use the engine's normal move rules including combined crown transfers when checked. No legal move loses. The trainer uses the engine's [threefold rule](rules.md#end-of-the-game). Ordinary repetition (`repetition`) scores half a point. Perpetual check (`perpetual_check`) loses for the checking player. The trainer now draws unfinished games after 1,000 plies. The pilot used 300 plies. The historical pilot below counted all fourfold repetitions as draws.
-- Count search nodes including quiescence, using an 8,192-slot transposition table for both players. If depth one fails to complete, score every legal successor statically outside the budget and record a fallback. This happened on 2,532 of 164,711 searched moves in self-play and 834 of 69,237 in the arena.
-- Store one JSON object per game with the starting MFEN (`startpos`), seed, node budget, opening length, MFEN moves, Black's score, ending and fallback count. Arena records include the candidate's color.
-- Replay each game, validating moves. Keep the first occurrence of each position within a game after the opening, excluding checks. Reject positions if baseline quiescence can improve the static score by more than 30 or if its 5,000-node test is inconclusive.
-- Reserve games with seed divisible by five for validation. Give each nonempty game equal total weight. Calibrate the sigmoid temperature on baseline training scores, then fix it. Minimize cross-entropy plus 0.001 times the sum of squared relative changes from the original weights. Ratios range from 0.1 to 3, with a lower bound of zero for the board discount.
-- Python uses continuous arithmetic for fitting. The second extraction measures the rounded candidate with the Rust evaluator, including per-square truncation. The arena interval uses the standard error across independent opening pairs with a normal approximation.
-
-## Weight format
-
-Each JSON file contains 19 signed integers in the order defined by [DEFAULT_WEIGHTS](../crates/alex/src/eval.rs). The board discount applies to each deployed piece. Both the discount and the multiple-influence factor use a denominator of 1024. Move ordering keeps its original capture priorities.
-
-| Parameter | Original | Pilot |
-|---|---:|---:|
-| L, H, K, P | 100, 200, 800, 600 | 64, 203, 1891, 673 |
-| G, N, R | 400, 400, 400 | 340, 459, 291 |
-| A, B, C | 400, 800, 1200 | 227, 383, 976 |
-| Influence near own and opposing crowns | 70, 100 | 11, 184 |
-| Multiple influence | 1800 | 2380 |
-| Defended piece, one and multiple defenders | 30, 30 | 28, 32 |
-| Attacked piece, one and multiple attackers | 30, 30 | 33, 31 |
-| Board discount | 200 | 78 |
-| Crown transfer penalty | 200 | 225 |
-
-## Pilot results
-
-Self-play produced 402 Black wins, 319 White wins and 279 draws (155 repetitions and 124 move limits). Training used 61,988 positions from 800 games. Validation used 15,669 positions from 200 games. The fitted temperature was 2804.173.
-
-| Held-out metric | Original | Pilot |
-|---|---:|---:|
-| Cross-entropy | 0.633917 | 0.614742 |
-| Mean squared error | 0.157136 | 0.148441 |
-
-Across 250 new opening pairs the candidate won 184, drew 104 and lost 212. Its score was 47.20% with an approximate 95% interval of 43.31% to 51.09%. Better prediction of the original engine's results did not establish a playing-strength gain. Keep the original weights as the baseline.
+上の例ではランダムに選んだ 8 手の序盤を 250 組使い、先後を入れ替えて計 500 局指します。学習とは別のシードを使います。合法手なしは負け、千日手は[ルール](rules.md)に従い、1,000 手で未決着なら引き分けです。深さ 1 の探索を完了できない場合は、全合法手の直後の静的評価値で手を選びます。

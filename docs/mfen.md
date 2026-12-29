@@ -1,117 +1,78 @@
-# MFEN and move notation
+# 局面と指し手の表記（MFEN）
 
-Alex represents a position as a single line containing the board, side to move, pieces in hand, and crown transfer counts. To record a game, keep the starting position and the sequence of moves played from it. See the [rules](rules.md) for how the pieces move.
+## 局面
 
-## Positions
-
-The initial position is written as follows.
+初期局面は次の 1 行です。半角スペースで 5 項目を区切ります。手数は含みません。
 
 ```text
 cngkpgnc/llhhhhll/8/8/8/8/LLHHHHLL/CNGPKGNC b - 0 0
 ```
 
-Separate the five fields with a single ASCII space. There is no move number.
-
-| Field | Meaning | Format |
+| 順番 | 項目 | 書き方 |
 |---|---|---|
-| 1 | Board | Ranks 8 to 1, each read from file A to H. Separate ranks with `/`. |
-| 2 | Side to move | `b` for Black or `w` for White. |
-| 3 | Pieces in hand | Black's pieces followed by White's. Use `-` if both hands are empty. |
-| 4 | Black's crown transfers | `0` or `2` places the crown on the king, `1` on the prince. |
-| 5 | White's crown transfers | Same convention as for Black. |
+| 1 | 盤面 | 8 段目から 1 段目までを `/` で区切り、各段を A 筋から H 筋へ書く。連続する空きマスは個数（1〜8）で表す。 |
+| 2 | 手番 | 先手は `b`、後手は `w`。 |
+| 3 | 持ち駒 | 先手、後手の順。双方ともなければ `-`。 |
+| 4 | 先手の譲位回数 | `0` と `2` は王、`1` は王子が王冠を持つ。 |
+| 5 | 後手の譲位回数 | 先手と同じ。 |
 
-The bottom left square is `A1` and the top right is `H8`. Encode consecutive empty squares with a digit from `1` to `8`. For example, `B3K3` describes a rank with Black's one-arrow archer on file A, Black's king on file E, and six empty squares. An empty rank is `8`.
+駒は先手が大文字、後手が小文字です。例えば `B3K3` は A 筋に先手の弓1、E 筋に先手の王がいる段です。
 
-### Piece codes
+| 盤上の表示 | 歩 | 重 | 王 | 子 | 将 | 騎 | 矢 | 弓 | 弓1 | 弓2 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 先手 | L | H | K | P | G | N | R | A | B | C |
+| 後手 | l | h | k | p | g | n | r | a | b | c |
 
-| Piece | Black | White |
+持ち駒は `L H G N R A l h g n r a` の順に空白なしで並べ、同じ駒が複数あれば記号の**後ろ**に枚数（2〜8）を付けます。`R2Al` は先手に矢 2 本と空の弓 1 枚、後手に歩 1 枚です。弓と矢は分け、王と王子は含めません。
+
+双方の王冠を持つ駒が盤上に必要です。サーバーは手番でない側に王手がかかっている開始局面も拒否します。初期局面から到達できるかまでは検証しません。
+
+## 指し手
+
+座標は先手から見て左下が `A1`、右上が `H8` です。後手も同じ座標を使います。駒を取る場合も書き方は同じです。
+
+| 操作 | 書き方 | 例 |
 |---|---|---|
-| Light infantry | L | l |
-| Heavy infantry | H | h |
-| King | K | k |
-| Prince | P | p |
-| General | G | g |
-| Knight | N | n |
-| Arrow | R | r |
-| Empty archer | A | a |
-| Archer with one arrow | B | b |
-| Archer with two arrows | C | c |
+| 移動 | 移動元＋移動先 | `B1A3` |
+| 射撃 | 弓の位置＋着地点＋`S` | `A1A2S` |
+| 回収 | 矢の位置＋味方の弓の位置 | `A2A1` |
+| 駒打ち | 空きマス＋駒の記号 | `F3C`（先手の弓2）、`F6l`（後手の歩） |
+| 補給 | 味方の弓の位置＋先手なら `R`、後手なら `r` | `A1R` |
+| 譲位と同時に指す | 指し手の末尾に `D` | `A1A2SD`（譲位と射撃） |
+| 譲位のみ | `D`（手番は変わらない） | `D A2A3` は 2 手とも同じ側が指す |
 
-The engine writes pieces in hand in the order `L H G N R A l h g n r a`, omitting absent pieces and spaces. Group identical pieces together. For two or more pieces, place a single digit from 2 to 8 **after** the piece code. For example, `R2Al` gives Black two arrows and an empty archer, and White one light infantry piece. Record a loaded archer in hand as an empty archer and separate arrows. Kings and princes never appear in hand.
+同じ表記でも局面によって意味が変わります。`F3R` は F3 が空なら矢を打つ手、矢を装填できる先手の弓があれば補給です。
 
-Each side must have the piece indicated by its crown transfer count on the board. A successful parse does not guarantee that the position is reachable from the initial position. When setting up a game, the server also rejects a position if the side that just moved is in check.
+### 弓の使い分け
 
-## Moves
-
-A square consists of an uppercase file letter and a rank digit. Both sides use the same coordinates. The board determines captures, so there is no capture marker.
-
-| Action | Format | Example |
-|---|---|---|
-| Move | Origin + destination | `B1A3` (a knight in the initial position) |
-| Shoot | Archer square + target + `S` | `A1A2S` |
-| Return | Arrow square + friendly archer square | `A2A1` |
-| Drop | Empty square + piece code | `F3C` (Black's two-arrow archer), `F6l` (White's light infantry) |
-| Supply | Friendly archer square + `R` for Black or `r` for White | `A1R` |
-| Standalone crown transfer | `D` | `D` (same side to move) |
-| Transfer combined with a move | Append `D` to the move | `A1A2SD` (transfer, shoot, then pass the turn) |
-
-The same string can describe different actions depending on the position. Two squares can indicate an arrow returning to a friendly archer. Likewise, `F3R` drops an arrow if F3 is empty, or supplies Black's archer on F3 if it has room for another arrow.
-
-### Example 1 — Playing from the initial position
-
-```text
-B1A3 G7G6
-```
-
-Black moves a knight from B1 to A3. White advances a light infantry piece from G7 to G6. The resulting position is
-
-```text
-cngkpgnc/llhhhh1l/6l1/8/8/N7/LLHHHHLL/C1GPKGNC b - 0 0
-```
-
-If the game starts with `D A2A3` instead, both entries belong to Black. White gets the turn only after `A2A3`, and the last four fields become `w - 1 0`.
-
-### Example 2 — Moving, shooting, supplying, and dropping
-
-Each row below starts from the same position. Black has a one-arrow archer on A1.
+次の局面で、各行の手をそれぞれ単独で指した結果を示します。
 
 ```text
 3k4/8/8/8/8/8/8/B3K3 b R2Al 0 0
 ```
 
-| Move | Resulting position |
-|---|---|
-| `A1A2` | `3k4/8/8/8/8/8/B7/4K3 w R2Al 0 0` |
-| `A1A2S` | `3k4/8/8/8/8/8/R7/A3K3 w R2Al 0 0` |
-| `A1R` | `3k4/8/8/8/8/8/8/C3K3 w RAl 0 0` |
-| `F3C` | `3k4/8/8/8/8/5C2/8/B3K3 w l 0 0` |
+| 手 | 操作 | 結果 |
+|---|---|---|
+| `A1A2` | 移動 | `3k4/8/8/8/8/8/B7/4K3 w R2Al 0 0` |
+| `A1A2S` | 射撃 | `3k4/8/8/8/8/8/R7/A3K3 w R2Al 0 0` |
+| `A1R` | 補給 | `3k4/8/8/8/8/8/8/C3K3 w RAl 0 0` |
+| `F3C` | 矢を 2 本装填して打つ | `3k4/8/8/8/8/5C2/8/B3K3 w l 0 0` |
 
-After `A1A2S D8D7`, Black can return the arrow with `A2A1`. In the last row, `F3C` spends everything in Black's hand, leaving only White's light infantry piece in hand.
-
-### Example 3 — Transferring the crown and shooting
-
-```text
-3kb3/8/8/8/8/8/8/B2PK3 b - 0 0
-```
-
-White's archer on E8 checks Black's king on E1. Black can play `A1A2SD` to transfer the crown to the prince on D1 and shoot from A1 to A2. The transfer and shot count as one move.
-
-```text
-3kb3/8/8/8/8/8/R7/A2PK3 w - 1 0
-```
-
-### Example 4 — Protecting an attacked recipient
+### 譲位と合駒
 
 ```text
 k2bb3/8/8/8/8/8/4G3/3PK3 b - 0 0
 ```
 
-The D8 archer attacks the prince on D1. The general on E2 shields the king on E1 from the E8 archer. Black can play `E2D2D` to transfer the crown and shield the prince in one action. The former king is now exposed. Neither `E2D2` nor standalone `D` is legal here.
+D8 の弓が D1 の王子を狙い、E2 の将が E8 の弓から E1 の王を守っています。`E2D2D` なら譲位と同時に将で王子を守れます。`E2D2` だけでは王が、`D` だけでは王子が王手を受けるため、どちらも指せません。
 
-## Implementation notes
+## CLI での入力
 
-- **HTTP.** The meaning of `mfen` depends on the message. It holds the current position in a game snapshot and a move in a `POST /api/move` request or analysis response. To play a move, send an exact string from the `legal` array returned by `GET /api/game`. The analysis result `resign` means the search returned no best move. It cannot be added to the game record.
-- **Rust.** Parse the position into a `Position`, then call its `read_move` method to decode a move. Check legality separately. To format a move, pass the side to move before the action to `move_to_mfen`. This also formats standalone transfers as `D`.
-- **CLI.** Use `position startpos moves B1A3 G7G6` or `position mfen <position> moves <move list>`. The `moves` keyword is required even for an empty list. Each move must match its legal MFEN notation exactly, including the case of piece codes. An invalid position or move rejects the entire command and preserves the previous position.
+`cargo run --release --bin alex-cli` で起動し、次のように入力します。
 
-See [position and move parsing](../crates/alex/src/position.rs), [move formatting](../crates/alex/src/types.rs), [GUI position decoding](../client/src/utils/game.ts), and [CLI input parsing](../crates/alex-cli/src/main.rs).
+```text
+position startpos moves B1A3 G7G6
+position mfen k2bb3/8/8/8/8/8/4G3/3PK3 b - 0 0 moves E2D2D
+```
+
+指し手がなくても `moves` は必要です。局面や指し手が不正ならコマンド全体を取り消し、元の局面を保ちます。
