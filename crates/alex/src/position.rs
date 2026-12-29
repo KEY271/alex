@@ -15,6 +15,9 @@ use crate::{
     zobrist,
 };
 
+/// Standard starting position with two arrows on each of the four archers.
+pub const INITIAL: &str = "cngkpgnc/llhhhhll/8/8/8/8/LLHHHHLL/CNGPKGNC b - 0 0";
+
 pub(crate) fn history_bit(key: u64) -> u64 {
     1 << (key >> 58)
 }

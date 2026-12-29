@@ -157,8 +157,7 @@ mod tests {
     }
 
     fn random_move_once(rng: &mut Xoshiro256StarStar, count: usize) {
-        let mut position =
-            Position::from_str("bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0").unwrap();
+        let mut position = Position::from_str(crate::position::INITIAL).unwrap();
         if !check_grid(&position) {
             println!("board: {}", position);
             panic!("Init check failed");

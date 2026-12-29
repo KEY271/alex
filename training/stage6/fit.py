@@ -13,7 +13,7 @@ from torch.nn import functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "nnue"))
 from train import Network, mirror_files, write_reference, evaluate, load
-from quantized import IntegerNetwork, STAGES, prepare
+from quantized import ACTIVE, IntegerNetwork, STAGES, prepare
 
 TEMPERATURE = 2804.173
 
@@ -22,7 +22,7 @@ def load_shard(path):
     """Share the decoded inputs across the seven runs and validation passes."""
     stat = path.stat()
     cache = path.with_suffix(".npz")
-    key = [stat.st_size, stat.st_mtime_ns]
+    key = [stat.st_size, stat.st_mtime_ns, ACTIVE]
     if cache.exists():
         with np.load(cache) as data:
             if data["source"].tolist() == key:

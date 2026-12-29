@@ -7,7 +7,7 @@ Alex represents a position as a single line containing the board, side to move, 
 The initial position is written as follows.
 
 ```text
-bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0
+cngkpgnc/llhhhhll/8/8/8/8/LLHHHHLL/CNGPKGNC b - 0 0
 ```
 
 Separate the five fields with a single ASCII space. There is no move number.
@@ -66,7 +66,7 @@ B1A3 G7G6
 Black moves a knight from B1 to A3. White advances a light infantry piece from G7 to G6. The resulting position is
 
 ```text
-bngkpgnb/llhhhh1l/6l1/8/8/N7/LLHHHHLL/B1GPKGNB b - 0 0
+cngkpgnc/llhhhh1l/6l1/8/8/N7/LLHHHHLL/C1GPKGNC b - 0 0
 ```
 
 If the game starts with `D A2A3` instead, both entries belong to Black. White gets the turn only after `A2A3`, and the last four fields become `w - 1 0`.

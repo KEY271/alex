@@ -1256,9 +1256,9 @@ fn quiescence_moves(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eval::{eval, DEFAULT, STAGE3, STAGE5};
+    use crate::eval::{eval, DEFAULT, STAGE5};
 
-    const START: &str = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0";
+    const START: &str = crate::position::INITIAL;
 
     const KNIGHT: &str = "8/4k3/8/8/3N4/8/8/K7 b - 0 0";
     const CHECKS: [&str; 4] = ["D4F5", "E7E6", "F5D4", "E6E7"];
@@ -1379,7 +1379,7 @@ mod tests {
 
     #[test]
     fn candidates_match_the_top_four_full_window_scores() {
-        for evaluator in [&*DEFAULT, &*STAGE3] {
+        for evaluator in [&*DEFAULT, &*STAGE5] {
             check_candidates(evaluator);
         }
     }

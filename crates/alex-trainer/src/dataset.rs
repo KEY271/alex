@@ -1,7 +1,7 @@
 //! Replay the saved games and label quiet positions with a larger search.
-use super::{legal, START};
+use super::{game_start, legal};
 use alex::{
-    eval::{STAGE3, STAGE5},
+    eval::STAGE5,
     nnue::features,
     position::Position,
     search::{quiet_for_training, search_nodes},
@@ -26,7 +26,7 @@ fn selection(game: &Value, opening: usize) -> Result<HashSet<usize>> {
     let mut rng = Xoshiro256StarStar::seed_from_u64(
         game["seed"].as_u64().ok_or("missing seed")? ^ 0x6a09_e667,
     );
-    let mut p: Position = START.parse()?;
+    let mut p: Position = game_start(game)?.parse()?;
     let mut seen = HashSet::new();
     let mut candidates = Vec::new();
     for (ply, m) in game["moves"]
@@ -53,22 +53,19 @@ fn selection(game: &Value, opening: usize) -> Result<HashSet<usize>> {
 }
 
 fn label(game: Value, nodes: u64) -> Result<Value> {
-    let mut p: Position = START.parse()?;
+    let startpos = game_start(&game)?;
+    let mut p: Position = startpos.parse()?;
     let mut seen = HashSet::new();
     let mut rows = Vec::new();
     let mut incomplete = 0;
     let mut mates = 0;
     let opening = game["opening"].as_u64().ok_or("missing opening")? as usize;
-    let selected = if game["teacher"] == "stage5" {
+    let selected = if game.get("profile").is_some() {
         Some(selection(&game, opening)?)
     } else {
         None
     };
-    let teacher = if selected.is_some() {
-        &*STAGE5
-    } else {
-        &*STAGE3
-    };
+    let teacher = &*STAGE5;
     for (ply, m) in game["moves"]
         .as_array()
         .ok_or("missing moves")?
@@ -90,11 +87,12 @@ fn label(game: Value, nodes: u64) -> Result<Value> {
         if retain {
             // Only a completed single-PV search at the same budget is reusable.
             // Older records and sampled opening moves have no cached result.
-            let cached = if selected.is_some() && game["nodes"] == nodes {
-                serde_json::from_value::<Option<(i16, usize)>>(game["searches"][ply].clone())?
-            } else {
-                None
-            };
+            let cached =
+                if selected.is_some() && game["teacher"] == "stage5" && game["nodes"] == nodes {
+                    serde_json::from_value::<Option<(i16, usize)>>(game["searches"][ply].clone())?
+                } else {
+                    None
+                };
             match cached.or_else(|| {
                 search_nodes(&mut p, nodes, teacher).map(|info| (info.value, info.depth))
             }) {
@@ -120,9 +118,9 @@ fn label(game: Value, nodes: u64) -> Result<Value> {
         }
         p.do_move(mv, None);
     }
-    let mut record = json!({"seed":game["seed"],"score":game["black_score"],"reason":game["reason"],"nodes":nodes,"incomplete":incomplete,"mates":mates,"rows":rows});
+    let mut record = json!({"startpos":startpos,"seed":game["seed"],"score":game["black_score"],"reason":game["reason"],"nodes":nodes,"incomplete":incomplete,"mates":mates,"rows":rows});
+    record["teacher"] = json!("stage5");
     if selected.is_some() {
-        record["teacher"] = game["teacher"].clone();
         record["profile"] = game["profile"].clone();
     }
     Ok(record)
@@ -158,6 +156,17 @@ pub fn generate(path: &str, nodes: u64, workers: usize) -> Result<()> {
 mod tests {
     use super::*;
     use crate::{play, profile, Policy};
+
+    #[test]
+    fn standard_games_use_stage5_without_profile_sampling() {
+        let game = play(1000011, 200, &STAGE5, &STAGE5, Policy::Standard);
+        assert_eq!(game["teacher"], "stage5");
+        assert_eq!(game["opening"], 4);
+        assert!(game.get("profile").is_none());
+        let rows = label(game, 200).unwrap();
+        assert_eq!(rows["teacher"], "stage5");
+        assert!(rows.get("profile").is_none());
+    }
 
     #[test]
     fn diverse_games_balance_profiles_and_replay_with_the_recorded_teacher() {

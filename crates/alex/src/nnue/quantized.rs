@@ -1,5 +1,5 @@
 //! ALXNNUE2. Embeddings use Q12, dense weights Q8 and activations 0..255.
-use super::{geometry, Side, INPUTS, WORDS};
+use super::{geometry, Side, INPUTS, MAX_ACTIVE, WORDS};
 use std::io::{Cursor, Read};
 
 const CROWN_ROWS: usize = INPUTS + 8 * 1344 + 20 * 225;
@@ -180,7 +180,10 @@ pub(super) struct Accumulator<'a> {
 
 impl Accumulator<'_> {
     pub(super) fn predict(&mut self, side: Side, us: &[usize], them: &[usize]) -> Result<f32> {
-        if us.len() != them.len() || us.len() > 40 || us.iter().chain(them).any(|&i| i >= INPUTS) {
+        if us.len() != them.len()
+            || us.len() > MAX_ACTIVE
+            || us.iter().chain(them).any(|&i| i >= INPUTS)
+        {
             return Err("Invalid sparse inputs");
         }
         let mut input = [0; FT * 2];
@@ -360,9 +363,7 @@ mod tests {
                 *v = rng.gen_range(-200..200);
             }
         }
-        let mut p: Position = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0"
-            .parse()
-            .unwrap();
+        let mut p: Position = crate::position::INITIAL.parse().unwrap();
         let mut history = Vec::new();
         let mut acc = model.accumulator();
         let mut check = |p: &Position| {

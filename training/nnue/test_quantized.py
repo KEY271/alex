@@ -5,13 +5,13 @@ from pathlib import Path
 
 import torch
 
-from quantized import IntegerNetwork, STAGES, activation, crown_features, pair, prepare
+from quantized import ACTIVE, IntegerNetwork, STAGES, activation, crown_features, pair, prepare
 from train import mirror_files, write_reference
 
 
 class IntegerTests(unittest.TestCase):
     def setUp(self):
-        self.x = torch.full((2, 2, 40), 1478, dtype=torch.int32)
+        self.x = torch.full((2, 2, ACTIVE), 1478, dtype=torch.int32)
         view = torch.tensor([128, 194, 513, 409, 1344, 1472, 1475])
         self.x[0, :, :len(view)] = view
         self.x[1] = mirror_files(self.x[0])
@@ -19,8 +19,8 @@ class IntegerTests(unittest.TestCase):
     def test_bucket_boundaries_and_symmetry(self):
         x = crown_features(self.x)
         self.assertTrue(torch.equal(x[0], x[1]))
-        self.assertEqual(x[0, 0, 40], 1478 + 128)
-        self.assertEqual(x[0, 0, 80], 1478 + 8 * 1344 + 2 * 225 + 112)
+        self.assertEqual(x[0, 0, ACTIVE], 1478 + 128)
+        self.assertEqual(x[0, 0, 2 * ACTIVE], 1478 + 8 * 1344 + 2 * 225 + 112)
 
     def test_rounding_and_gradient(self):
         x = torch.tensor([-1., 127., 128., 65280., 65281.], requires_grad=True)

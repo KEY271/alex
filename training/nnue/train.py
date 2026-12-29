@@ -12,10 +12,9 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from quantized import IntegerNetwork, STAGES, prepare
+from quantized import ACTIVE, IntegerNetwork, STAGES, prepare
 
 INPUTS = 1478
-ACTIVE = 40  # 32 pieces, four loose arrows, two crowns, two transfer counters
 BATCH = 2048
 
 

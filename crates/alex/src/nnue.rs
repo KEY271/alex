@@ -5,6 +5,8 @@ use crate::{
     types::{Piece, PieceType, Side, Value, VALUE_WIN},
 };
 
+/// 32 pieces, eight loose arrows, two crowns and two transfer counters.
+pub const MAX_ACTIVE: usize = 44;
 pub const INPUTS: usize = 1478;
 
 /// Visit one index per perspective, with the side to move first. Both views
@@ -239,8 +241,8 @@ impl Accumulator<'_> {
         let raw = match &mut self.0 {
             State::Legacy(acc) => acc.update(p.side, |add| features(p, add)),
             State::Integer(acc) => {
-                let mut us = [0; 40];
-                let mut them = [0; 40];
+                let mut us = [0; MAX_ACTIVE];
+                let mut them = [0; MAX_ACTIVE];
                 let mut n = 0;
                 features(p, |a, b| {
                     us[n] = a;
@@ -285,13 +287,21 @@ mod tests {
 
     #[test]
     fn start_position_is_symmetric_and_has_no_active_hand_features() {
-        let p: Position = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0"
-            .parse()
-            .unwrap();
+        let p: Position = crate::position::INITIAL.parse().unwrap();
         let [us, them] = inputs(&p);
         assert_eq!(us, them);
         assert_eq!(us.len(), 36);
         assert!(us.range(1280..1344).next().is_none());
+    }
+
+    #[test]
+    fn all_eight_arrows_can_be_loose() {
+        let p: Position = "angkpgna/llhhhhll/rrrrrrrr/8/8/8/LLHHHHLL/ANGPKGNA b - 0 0"
+            .parse()
+            .unwrap();
+        for view in inputs(&p) {
+            assert_eq!(view.len(), MAX_ACTIVE);
+        }
     }
 
     #[test]
@@ -311,9 +321,7 @@ mod tests {
             output: Layer::read(|| rng.gen_range(-0.2..0.2)),
         })));
         let mut acc = network.accumulator();
-        let mut p: Position = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0"
-            .parse()
-            .unwrap();
+        let mut p: Position = crate::position::INITIAL.parse().unwrap();
         let mut played = Vec::new();
         for ply in 0..150 {
             let mut list = MoveList::new();

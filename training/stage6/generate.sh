@@ -2,6 +2,13 @@
 # Run in a dedicated experiment directory containing the source tree in src/.
 set -euo pipefail
 mkdir -p games
+# One-arrow runs predate the startpos field. Do not append to those runs.
+for shard in games/*.jsonl rows/*.jsonl; do
+    if [[ -f "$shard" ]] && ! grep -qm1 '"startpos":' "$shard"; then
+        echo "Legacy shard $shard. Use a fresh directory for two-arrow games." >&2
+        exit 1
+    fi
+done
 for ((i=0; i<100; i++)); do
     file=$(printf 'games/%03d.jsonl' "$i")
     if [[ ! -f "$file" ]]; then

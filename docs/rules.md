@@ -10,17 +10,17 @@ Black plays first and starts at the bottom of the 8 × 8 board. Black moves forw
 
 ```text
     A B C D E F G H
- 8  b n g k p g n b  White
+ 8  c n g k p g n c  White
  7  l l h h h h l l
  6  . . . . . . . .
  5  . . . . . . . .
  4  . . . . . . . .
  3  . . . . . . . .
  2  L L H H H H L L
- 1  B N G P K G N B  Black
+ 1  C N G P K G N C  Black
 ```
 
-Uppercase letters represent Black's pieces, lowercase letters White's, and dots empty squares. Black's king starts on E1 and prince on D1. White's king starts on D8 and prince on E8. Each corner holds an archer with one arrow. Neither player has pieces in hand.
+Uppercase letters represent Black's pieces, lowercase letters White's, and dots empty squares. Black's king starts on E1 and prince on D1. White's king starts on D8 and prince on E8. Each corner holds an archer with two arrows. Neither player has pieces in hand.
 
 Players take turns moving a piece, dropping a piece from hand, shooting an arrow, returning an arrow, or supplying an archer. Transferring the crown alone does not end the turn.
 

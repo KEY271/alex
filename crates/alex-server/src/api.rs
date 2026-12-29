@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use alex::{
     eval::HYBRID,
-    position::{Position, Repetition},
+    position::{Position, Repetition, INITIAL},
     search::search,
     types::{move_to_mfen, Move, Side, Value},
 };
@@ -13,7 +13,6 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-const INITIAL: &str = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0";
 type Shared = Arc<Mutex<Game>>;
 type Error = (StatusCode, &'static str);
 type Reply = Result<Json<Snapshot>, Error>;
@@ -397,6 +396,24 @@ mod tests {
         assert_eq!(game.seek(8).unwrap().repetition, end.repetition);
         let _ = game.seek(7).unwrap();
         assert!(game.play("G7G6").unwrap().repetition.is_none());
+    }
+
+    #[test]
+    fn new_game_archers_can_shoot_twice_without_reloading() {
+        let mut game = Game::default();
+        assert_eq!(
+            game.position.to_string(),
+            "cngkpgnc/llhhhhll/8/8/8/8/LLHHHHLL/CNGPKGNC b - 0 0"
+        );
+        for mv in [
+            "A2A3", "A7A6", "A1A2S", "A8A7S", "B2B3", "B7B6", "A1B2S", "A8B7S",
+        ] {
+            game.append(mv).unwrap();
+        }
+        assert_eq!(
+            game.position.to_string(),
+            "angkpgnc/rrhhhhll/ll6/8/8/LL6/RRHHHHLL/ANGPKGNC b - 0 0"
+        );
     }
 
     #[test]

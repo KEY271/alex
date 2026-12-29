@@ -59,7 +59,7 @@ fn mfen(s: &str) -> IResult<&str, String> {
 }
 
 fn position(s: &str) -> IResult<&str, Command> {
-    let startpos = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0".to_string();
+    let startpos = alex::position::INITIAL.to_string();
     let (s, _) = tag("position")(s)?;
     let (s, _) = space1(s)?;
     let (s, mfen) = alt((value(startpos, tag("startpos")), mfen))(s)?;

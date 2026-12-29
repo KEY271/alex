@@ -753,7 +753,7 @@ mod tests {
     fn mate_matches_exhaustive_play() {
         let mut rng = Xoshiro256StarStar::seed_from_u64(605);
         for start in [
-            "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0",
+            crate::position::INITIAL,
             "3g3R/4H3/b4H2/1h6/Lb1lL3/2H3B1/3G4/P1H3k1 w Hl5h2g2n4a 1 0",
         ] {
             for _ in 0..5 {

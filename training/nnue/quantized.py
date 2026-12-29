@@ -8,6 +8,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+ACTIVE = 44  # 32 pieces, eight loose arrows, two crowns and two transfer counters
 FT = 512
 Q = 4096
 DENSE = 256 * 255
@@ -115,9 +116,9 @@ class IntegerNetwork(nn.Module):
 
     def forward(self, x):
         if self.stage >= 3:
-            threats = x[..., 60:].flatten(0, 1)
-            local = x[..., 40:60].reshape(-1, 10)
-            x = x[..., :40]
+            threats = x[..., ACTIVE + 20:].flatten(0, 1)
+            local = x[..., ACTIVE:ACTIVE + 20].reshape(-1, 10)
+            x = x[..., :ACTIVE]
         if self.stage >= 2:
             x = crown_features(x)
         w = self.embedding()

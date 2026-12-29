@@ -36,6 +36,11 @@ class Stage6Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Duplicate"):
             inspect([self.path, self.path])
 
+    def test_mixed_starting_positions_are_rejected(self):
+        self.write([dict(seed=1, rows=[]), dict(seed=2, rows=[], startpos="two-arrow")])
+        with self.assertRaisesRegex(ValueError, "Mixed starting positions"):
+            inspect([self.path])
+
     def test_validation_compares_static_on_known_results_only(self):
         self.write([dict(seed=i, reason=reason, score=1,
                          rows=[[True, 0, 1, static, [0], [1]]])

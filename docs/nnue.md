@@ -2,7 +2,23 @@
 
 See [integer NNUE experiments](nnue-v2.md) for the staged training options and match results.
 
-The CLI and GUI use the embedded [Stage 5 network](../training/nnue/stage5.nnue) with a classical endgame adjustment. The trainer uses [Stage 3](../training/nnue/stage3.nnue) for `generate` and raw Stage 5 for [`diverse`](nnue-v2.md#stage-6-experiment). The `label` command uses Stage 5 for games marked with that teacher and Stage 3 for earlier records. The original pilot's `selfplay` command and the default arena opponent use classical evaluation. Loading a network in Rust only requires the engine crate.
+The CLI and GUI use the embedded [Stage 5 network](../training/nnue/stage5.nnue) with a classical endgame adjustment. The trainer uses raw Stage 5 for `generate`, [`diverse`](nnue-v2.md#stage-6-experiment) and `label`. Only games with a diversity profile use the 128-position sampling limit. The original pilot's `selfplay` command and the default arena opponent use classical evaluation. Loading a network in Rust only requires the engine crate.
+
+## Starting positions and compatibility
+
+Stages 1–5 and the interrupted Stage 6 run used one arrow per archer.
+New games start with two arrows per archer. Keep the old results as
+one-arrow baselines. Use a fresh output directory for two-arrow experiments.
+New trainer games and labels include the starting MFEN in `startpos`.
+When replaying trainer games without that field, Alex uses the historical
+one-arrow position. Changing the starting MFEN of an existing game would
+invalidate its positions and labels.
+
+The embedded Stage 5 weights are unchanged. Both network formats retain
+their original feature indices. Each view now allows 44 active features,
+including up to eight loose arrows. The existing unary hand features still
+saturate at four arrows per side. The board and move generator track all
+eight arrows. Rebuild the trainer before using the updated Python scripts.
 
 ## Hybrid evaluation
 
@@ -12,9 +28,13 @@ At full weight the leader receives one sixteenth of its classical material advan
 
 Static scores stay strictly inside the terminal scores of ±20,000. The trainer and the raw `STAGE5` evaluator retain the original network output for comparisons. The network experiments below used the raw models.
 
+## Historical experiments
+
+The tables below report results with the original teachers and one-arrow starting position. Only the selected Stage 5 model ships with Alex. Historical checkpoint files can be found in revision `4b6099a`. The example commands use the current trainer and require fresh output directories. For older opponents, use the outputs from earlier examples or supply a model path explicitly.
+
 ## Stage 5 with a neural teacher and a 1,000-ply limit
 
-Stage 3 plays both sides, scores the opening candidates, filters quiet positions and supplies both the search targets and the static baseline. A game that ends on ply 1,000 by lack of legal moves or repetition keeps its actual result. Otherwise the trainer records a draw for match scoring and uses only the search target for learning.
+In the original run, Stage 3 played both sides, scored the opening candidates, filtered quiet positions and supplied both the search targets and the static baseline. A game that ends on ply 1,000 by lack of legal moves or repetition keeps its actual result. Otherwise the trainer records a draw for match scoring and uses only the search target for learning.
 
 The experiment reuses the Stage 4 opening seeds, search budgets and game split. Sampling without replacement within each split keeps the position counts identical despite the longer games. All ten networks train from scratch on the same sample.
 
@@ -31,7 +51,7 @@ python training/nnue/sweep.py "$out/sample.jsonl" "$out/sweep" \
     --seeds 43 44 45 46 47 48 49 50 51 52 --device cuda
 ~~~
 
-Use the [Stage 4 selection procedure](#stage-4-checkpoint-selection) with the new limit in every round. Pass `training/nnue/stage3.nnue` explicitly as the arena opponent. The earlier experiments below used historical trainer versions with a 300-ply limit and a classical teacher. Use commit `45c35d6` for the original Stage 4 generation and labeling commands.
+Use the [Stage 4 selection procedure](#stage-4-checkpoint-selection) with the new limit in every round. Use `training/nnue/stage5.nnue` as the baseline for new matches. The earlier experiments below used historical trainer versions with a 300-ply limit and a classical teacher. Use commit `45c35d6` for the original Stage 4 generation and labeling commands.
 
 ### Stage 5 data
 
@@ -68,7 +88,7 @@ The first three matches used the same 250 held-out opening pairs starting at see
 | Candidate | Opponent | W / D / L | Score | Approximate 95% interval |
 |---|---|---:|---:|---:|
 | Stage 5 | Stage 3 | 365 / 24 / 111 | 75.4% | 71.83–78.97% |
-| [Stage 5 loss selection](../training/nnue/stage5-loss.nnue) | Stage 3 | 372 / 32 / 96 | 77.6% | 74.19–81.01% |
+| Stage 5 loss selection | Stage 3 | 372 / 32 / 96 | 77.6% | 74.19–81.01% |
 | Stage 4 match selection | Stage 3 | 247 / 29 / 224 | 52.3% | 47.90–56.70% |
 | Stage 5 | Stage 4 match selection | 355 / 32 / 113 | 74.2% | 70.58–77.82% |
 
@@ -78,7 +98,7 @@ Truncating the Stage 5 vs. Stage 3 games at 300 plies gives 153 wins, 279 draws 
 
 ## Stage 4 after the move generation fixes
 
-[Stage 4](../training/nnue/stage4.nnue) trained from scratch on fresh self-play games. Commit `45c35d6` includes both the friendly archer pin fix and the check evasion fixes. Generation, labeling and both sides of each match used this engine. A GPU runtime error occurred before the first epoch, so training ran on the Ryzen 7 5700X CPU with six threads.
+Stage 4 trained from scratch on fresh self-play games. Commit `45c35d6` includes both the friendly archer pin fix and the check evasion fixes. Generation, labeling and both sides of each match used this engine. A GPU runtime error occurred before the first epoch, so training ran on the Ryzen 7 5700X CPU with six threads.
 
 Run from the repository root with a fresh output directory.
 
@@ -92,7 +112,7 @@ mkdir "$out"
 python training/nnue/train.py "$out/rows.jsonl" "$out/stage4.nnue" \
     --device cpu --threads 6 --mirror --feature-lr 0.00015 --check "$out/stage4.ref"
 "$trainer" check "$out/stage4.nnue" "$out/stage4.ref"
-"$trainer" arena 250 5000 150000 16 "$out/stage4.nnue" training/nnue/stage3.nnue > "$out/stage3.arena.jsonl"
+"$trainer" arena 250 5000 150000 16 "$out/stage4.nnue" target/stage3/stage3.nnue > "$out/stage3.arena.jsonl"
 "$trainer" arena 250 5000 150000 16 "$out/stage4.nnue" > "$out/classical.arena.jsonl"
 python training/report.py "$out/stage3.arena.jsonl"
 python training/report.py "$out/classical.arena.jsonl"
@@ -146,7 +166,7 @@ The final comparison used the second-round winner, the lowest-loss checkpoint ac
 
 | Candidate | Blended validation CE | W / D / L | Score vs. Stage 3 | Approximate 95% interval |
 |---|---:|---:|---:|---:|
-| [Match winner](../training/nnue/stage4-arena.nnue), seed 44, epoch 1 | 0.6129403 | 121 / 251 / 128 | 49.3% | 46.29–52.31% |
+| Match winner, seed 44, epoch 1 | 0.6129403 | 121 / 251 / 128 | 49.3% | 46.29–52.31% |
 | Lowest loss, seed 51, epoch 1 | 0.6126183 | 66 / 279 / 155 | 41.1% | 38.22–43.98% |
 | Original Stage 4, seed 42, epoch 1 | 0.6130262 | 68 / 258 / 174 | 39.4% | 36.55–42.25% |
 
@@ -169,7 +189,7 @@ python training/nnue/train.py "$out/rows.jsonl" "$out/stage3.nnue" \
     --device cuda --mirror --feature-lr 0.00015 --check "$out/stage3.ref"
 "$trainer" check "$out/stage3.nnue" "$out/stage3.ref"
 "$trainer" arena 250 5000 120000 16 "$out/stage3.nnue" > "$out/classical.arena.jsonl"
-"$trainer" arena 250 5000 120000 16 "$out/stage3.nnue" training/nnue/stage2.nnue > "$out/stage2.arena.jsonl"
+"$trainer" arena 250 5000 120000 16 "$out/stage3.nnue" target/nnue/stage2.nnue > "$out/stage2.arena.jsonl"
 python training/report.py "$out/classical.arena.jsonl"
 python training/report.py "$out/stage2.arena.jsonl"
 ```
@@ -197,7 +217,7 @@ The direct comparison is inconclusive. Of the 284 draws against Stage 2, 271 rea
 
 ## Reproduce the first two runs
 
-The [Stage 1](../training/nnue/stage1.nnue) and [Stage 2](../training/nnue/stage2.nnue) experiments used fourfold repetition with no penalty for perpetual check. New games use the [threefold rule](rules.md#end-of-the-game), so regenerate the pilot games for a new run under the current rules.
+The Stage 1 and Stage 2 experiments used fourfold repetition with no penalty for perpetual check. New games use the [threefold rule](rules.md#end-of-the-game), so regenerate the pilot games for a new run under the current rules.
 
 Run these commands from the repository root. Training uses CPU PyTorch and NumPy. These runs used PyTorch 2.16.0 and NumPy 2.5.3 on arm64 macOS. Use separate seeds for training and evaluation. Keep intermediate data outside version control. Cleaning the Cargo target directory removes the generated data.
 
@@ -234,7 +254,7 @@ For a direct comparison, pass two model paths to `arena`. The first is the candi
 
 ```sh
 target/release/alex-trainer arena 250 5000 61000 6 \
-    training/nnue/stage2.nnue training/nnue/stage1.nnue > target/nnue/direct.jsonl
+    target/nnue/stage2.nnue target/nnue/stage1.nnue > target/nnue/direct.jsonl
 python training/report.py target/nnue/direct.jsonl
 ```
 

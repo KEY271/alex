@@ -58,7 +58,7 @@ The browser exports the complete move list from its snapshot. A JSON file contai
 
 ```json
 {
-  "startpos": "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0",
+  "startpos": "cngkpgnc/llhhhhll/8/8/8/8/LLHHHHLL/CNGPKGNC b - 0 0",
   "moves": ["B1A3", "G7G6"],
   "search_values": [12, null, 7]
 }

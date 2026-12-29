@@ -306,9 +306,7 @@ fn checks_pins_transfers_and_archers() {
 fn random_play_from_reference_moves() {
     let mut rng = Xoshiro256StarStar::seed_from_u64(41);
     for _ in 0..32 {
-        let mut p: Position = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0"
-            .parse()
-            .unwrap();
+        let mut p: Position = alex::position::INITIAL.parse().unwrap();
         for _ in 0..128 {
             let moves = compare(&p);
             let Some(&mv) = moves.choose(&mut rng) else {

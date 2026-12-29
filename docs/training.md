@@ -1,6 +1,10 @@
 # Training and comparing evaluation weights
 
-The trainer fits the existing 19 evaluation parameters. The GUI and CLI retain the original weights. The [pilot weights](../training/pilot.json) are an experimental opponent.
+The trainer fits the existing 19 evaluation parameters. The GUI and CLI use the [Stage 5 hybrid evaluator](nnue.md#hybrid-evaluation). The pilot weights were an experimental opponent.
+
+The pilot used one arrow per archer. New games use two. See
+[starting positions and compatibility](nnue.md#starting-positions-and-compatibility)
+before reusing existing data.
 
 ## Reproduce the pilot
 
@@ -27,14 +31,14 @@ $trainer arena 250 5000 20000 6 "$out/weights.json" > "$out/arena.jsonl"
 python training/report.py "$out/arena.jsonl"
 ```
 
-Use `training/pilot.json` in place of `"$out/weights.json"` in the arena command to test the saved candidate directly. Each evaluator allocates about 122 MiB shared across workers. Output order can vary with scheduling. The fit sorts games by seed.
+Each evaluator allocates about 122 MiB shared across workers. Output order can vary with scheduling. The fit sorts games by seed.
 
 ## Protocol
 
 - Start at the standard position and sample eight uniformly random legal moves using the game seed. Each arena seed plays twice with reversed colors. Use a separate range of seeds for matches. The report checks that both games in each pair had the same opening moves.
 - Use the engine's normal move rules including combined crown transfers when checked. No legal move loses. The trainer uses the engine's [threefold rule](rules.md#end-of-the-game). Ordinary repetition (`repetition`) scores half a point. Perpetual check (`perpetual_check`) loses for the checking player. The trainer now draws unfinished games after 1,000 plies. The pilot used 300 plies. The historical pilot below counted all fourfold repetitions as draws.
 - Count search nodes including quiescence, using an 8,192-slot transposition table for both players. If depth one fails to complete, score every legal successor statically outside the budget and record a fallback. This happened on 2,532 of 164,711 searched moves in self-play and 834 of 69,237 in the arena.
-- Store one JSON object per game with the seed, node budget, opening length, MFEN moves, Black's score, ending and fallback count. Arena records include the candidate's color.
+- Store one JSON object per game with the starting MFEN (`startpos`), seed, node budget, opening length, MFEN moves, Black's score, ending and fallback count. Arena records include the candidate's color.
 - Replay each game, validating moves. Keep the first occurrence of each position within a game after the opening, excluding checks. Reject positions if baseline quiescence can improve the static score by more than 30 or if its 5,000-node test is inconclusive.
 - Reserve games with seed divisible by five for validation. Give each nonempty game equal total weight. Calibrate the sigmoid temperature on baseline training scores, then fix it. Minimize cross-entropy plus 0.001 times the sum of squared relative changes from the original weights. Ratios range from 0.1 to 3, with a lower bound of zero for the board discount.
 - Python uses continuous arithmetic for fitting. The second extraction measures the rounded candidate with the Rust evaluator, including per-square truncation. The arena interval uses the standard error across independent opening pairs with a normal approximation.

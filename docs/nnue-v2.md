@@ -48,7 +48,7 @@ each archer ray by direction, load, target and range (1, 2–3 or 4+), clear
 return lines, supply and loaded-drop resources. A loaded archer contributes one
 attack per target even if both a step and a shot reach it. The Rust trainer
 streams the same features to Python with `geometry [threats]`, reading padded
-40-element little-endian u16 views and writing 20 or 348 u16 indices per view.
+44-element little-endian u16 views and writing 20 or 348 u16 indices per view.
 The extra slots use the table sizes as padding. The Python loader trims unused
 threat slots. The original records remain unchanged.
 
@@ -153,6 +153,9 @@ effect of dataset size.
 
 ## Stage 6 experiment
 
+The original run used one arrow per archer. Start a new directory for the
+two-arrow run. See [data compatibility](nnue.md#starting-positions-and-compatibility).
+
 Raw Stage 5 plays 100,000 games at 5,000 nodes per move. Each profile has
 16,000 training and 4,000 validation games. Seeds divisible by five go to
 validation. The profile is the integer quotient of the seed by five, modulo
@@ -186,7 +189,7 @@ the games use 5,000 nodes.
 
 Use a fresh working directory with the repository in `src/`. Build the
 trainer there and set `PYTHON` to a Python interpreter with NumPy and
-PyTorch. For direct comparisons, put the six original screen models in
+PyTorch. If available, place previous models for optional comparisons in
 `controls/` as `<architecture>-full.nnue`, including `threats-scaled-full.nnue`.
 
 ~~~sh

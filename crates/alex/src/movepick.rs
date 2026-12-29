@@ -410,9 +410,7 @@ mod tests {
 
     #[test]
     fn previous_pv_move_is_first_and_not_repeated() {
-        let position: Position = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0"
-            .parse()
-            .unwrap();
+        let position: Position = crate::position::INITIAL.parse().unwrap();
         let mut picker = MovePicker::new(&position);
         let mut expected: Vec<_> = std::iter::from_fn(|| picker.next_move(&position)).collect();
         let preferred = expected.pop().unwrap();

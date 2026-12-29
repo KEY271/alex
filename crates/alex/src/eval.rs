@@ -32,13 +32,6 @@ pub enum Evaluator {
     Hybrid(Box<crate::nnue::Network>),
 }
 
-/// Teacher used to generate and label the Stage 5 dataset.
-pub static STAGE3: LazyLock<Evaluator> = LazyLock::new(|| {
-    let network = crate::nnue::Network::load(include_bytes!("../../../training/nnue/stage3.nnue"))
-        .expect("Invalid embedded Stage 3 NNUE");
-    Evaluator::Neural(Box::new(network))
-});
-
 fn stage5_network() -> Box<crate::nnue::Network> {
     let network = crate::nnue::Network::load(include_bytes!("../../../training/nnue/stage5.nnue"))
         .expect("Invalid embedded Stage 5 NNUE");

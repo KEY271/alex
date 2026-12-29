@@ -2,10 +2,10 @@ mod dataset;
 mod geometry;
 
 use alex::{
-    eval::{Evaluator, DEFAULT, STAGE3, STAGE5},
+    eval::{Evaluator, DEFAULT, STAGE5},
     movegen::{GenType, MoveList},
     nnue::Network,
-    position::{Position, Repetition},
+    position::{Position, Repetition, INITIAL},
     search::{search_candidates, search_nodes},
     types::{
         get_from, get_move_type, get_to, is_demise, move_to_mfen, Move, MoveType, Side,
@@ -20,9 +20,17 @@ use rand_xoshiro::Xoshiro256StarStar;
 use serde_json::{json, Value};
 use std::{env, error::Error, fs, thread};
 
-const START: &str = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0";
+// Games written before the two-arrow correction had no startpos field.
+const LEGACY_START: &str = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0";
 const OPENING: usize = 8;
 const LIMIT: usize = 1000;
+
+fn game_start(game: &Value) -> Result<&str, &'static str> {
+    match game.get("startpos") {
+        None => Ok(LEGACY_START),
+        Some(value) => value.as_str().ok_or("invalid startpos"),
+    }
+}
 
 fn extract(path: &str, model: &Evaluator) -> Result<(), Box<dyn Error>> {
     use alex::{
@@ -33,7 +41,8 @@ fn extract(path: &str, model: &Evaluator) -> Result<(), Box<dyn Error>> {
     println!("{}", json!({"default":DEFAULT_WEIGHTS}));
     for line in BufReader::new(fs::File::open(path)?).lines() {
         let game: Value = serde_json::from_str(&line?)?;
-        let mut p: Position = START.parse()?;
+        let startpos = game_start(&game)?;
+        let mut p: Position = startpos.parse()?;
         let mut seen = std::collections::HashSet::new();
         let mut rows = Vec::new();
         for (ply, notation) in game["moves"]
@@ -61,7 +70,7 @@ fn extract(path: &str, model: &Evaluator) -> Result<(), Box<dyn Error>> {
         }
         println!(
             "{}",
-            json!({"seed":game["seed"],"score":game["black_score"],"rows":rows})
+            json!({"startpos":startpos,"seed":game["seed"],"score":game["black_score"],"rows":rows})
         );
     }
     Ok(())
@@ -90,7 +99,7 @@ fn sample(candidates: &[(Move, Score)], rng: &mut Xoshiro256StarStar) -> Option<
 #[derive(Clone, Copy, PartialEq)]
 enum Policy {
     Arena,
-    Stage5,
+    Standard,
     Diverse,
 }
 
@@ -133,7 +142,7 @@ fn play(seed: u64, nodes: u64, black: &Evaluator, white: &Evaluator, policy: Pol
     let diversify = policy != Policy::Arena;
     let diverse = policy == Policy::Diverse;
     let group = profile(seed);
-    let mut p: Position = START.parse().unwrap();
+    let mut p: Position = INITIAL.parse().unwrap();
     let mut rng = Xoshiro256StarStar::seed_from_u64(seed);
     let mut moves = Vec::new();
     let mut fallbacks = 0;
@@ -141,7 +150,7 @@ fn play(seed: u64, nodes: u64, black: &Evaluator, white: &Evaluator, policy: Pol
     let mut searches = Vec::new();
     let opening = match policy {
         Policy::Arena => OPENING,
-        Policy::Stage5 => 4,
+        Policy::Standard => 4,
         Policy::Diverse => [4, 12, 20, 8, 16][group as usize],
     };
     let (score, reason) = loop {
@@ -210,13 +219,13 @@ fn play(seed: u64, nodes: u64, black: &Evaluator, white: &Evaluator, policy: Pol
         moves.push(move_to_mfen(mv, p.side));
         p.do_move(mv, None);
     };
-    let mut game = json!({"seed":seed,"nodes":nodes,"opening":opening,"moves":moves,"black_score":score,"reason":reason,"fallbacks":fallbacks});
+    let mut game = json!({"startpos":INITIAL,"seed":seed,"nodes":nodes,"opening":opening,"moves":moves,"black_score":score,"reason":reason,"fallbacks":fallbacks});
     if diverse {
         game["profile"] = json!(group);
-        game["teacher"] = json!("stage5");
         game["searches"] = json!(searches);
     }
     if diversify {
+        game["teacher"] = json!("stage5");
         game["sampled"] = json!(sampled);
     }
     game
@@ -301,7 +310,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let opponent = args.get(6).map(|path| model(path)).transpose()?;
     let opponent = opponent.as_ref().unwrap_or_else(|| &DEFAULT);
     let policy = match args[0].as_str() {
-        "generate" => Policy::Stage5,
+        "generate" => Policy::Standard,
         "diverse" => Policy::Diverse,
         _ => Policy::Arena,
     };
@@ -329,8 +338,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         }
                     } else {
                         let player = match policy {
-                            Policy::Stage5 => &STAGE3,
-                            Policy::Diverse => &STAGE5,
+                            Policy::Standard | Policy::Diverse => &STAGE5,
                             Policy::Arena => &DEFAULT,
                         };
                         println!("{}", play(seed, nodes, player, player, policy));
@@ -356,10 +364,17 @@ mod tests {
     }
 
     #[test]
+    fn older_games_keep_their_one_arrow_start() {
+        assert_eq!(game_start(&json!({})).unwrap(), LEGACY_START);
+        assert!(game_start(&json!({"startpos":42})).is_err());
+    }
+
+    #[test]
     fn recorded_game_replays_and_is_repeatable() {
         let game = play(1003, 2000, &DEFAULT, &DEFAULT, Policy::Arena);
+        assert_eq!(game["startpos"], INITIAL);
         assert_eq!(game, play(1003, 2000, &DEFAULT, &DEFAULT, Policy::Arena));
-        let mut p: Position = START.parse().unwrap();
+        let mut p: Position = game_start(&game).unwrap().parse().unwrap();
         for text in game["moves"].as_array().unwrap() {
             let mv = p.read_move(text.as_str().unwrap().to_owned()).unwrap();
             assert!(legal(&p).slice(0).iter().any(|m| m.mv == mv));

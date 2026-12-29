@@ -10,6 +10,7 @@ import numpy as np
 
 def inspect(paths, production=False):
     seen = set()
+    starts = set()
     games = Counter()
     positions = Counter()
     ranks = np.zeros(8, dtype=np.int64)
@@ -20,6 +21,9 @@ def inspect(paths, production=False):
         with path.open() as stream:
             for line in stream:
                 game = json.loads(line)
+                starts.add(game.get("startpos"))
+                if len(starts) > 1:
+                    raise ValueError("Mixed starting positions in training data")
                 seed = game["seed"]
                 if seed in seen:
                     raise ValueError(f"Duplicate game {seed}")
@@ -54,7 +58,7 @@ def inspect(paths, production=False):
                 end += 1
             chunk = views[start:end]
             start = end
-            x = np.full((len(chunk), 40), 1478, dtype=np.int32)
+            x = np.full((len(chunk), max(len(v) for v, _, _ in chunk)), 1478, dtype=np.int32)
             for i, (v, _, _) in enumerate(chunk):
                 x[i, :len(v)] = v
             c = np.array([c for _, c, _ in chunk])[:, None]
