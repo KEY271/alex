@@ -12,15 +12,13 @@ body,
 /* Keep the original square board and two stands beside the move record. */
 .board-layout {
     flex: none;
-    height: min(100%, calc(80vw - 300px));
+    height: min(100%, calc(80vw - 336px));
 }
 @media (max-width: 800px) {
     .board-layout {
         height: calc(80vw - 54px);
-        max-height: 60vh;
-    }
-    aside {
-        flex: none;
+        /* Keep the controls and record visible below the board when possible. */
+        max-height: min(60vh, max(12rem, calc(100% - 17rem)));
     }
 }
 @media (max-width: 500px) {

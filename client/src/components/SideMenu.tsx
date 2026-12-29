@@ -11,7 +11,24 @@ type Props = {
     flip: () => void;
     reset: () => void;
     analyze: () => void;
+    match: () => void;
+    moveNow?: () => void;
+    importRecord: (file: File) => void;
+    status: string;
+    elapsed: number | null;
+    limit: number | null;
 };
+
+function exportRecord({ startpos, moves, evaluations }: Game) {
+    const search_values = evaluations.map((score) => score.search_value);
+    const json = JSON.stringify({ startpos, moves, search_values }, null, 2);
+    const url = URL.createObjectURL(new Blob([json], { type: "application/json" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "alex-" + new Date().toISOString().slice(0, 19).replace(/:/g, "-") + "Z.json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 function Record({ game, seek }: Pick<Props, "game" | "seek">) {
     const { moves, current } = game;
@@ -32,7 +49,7 @@ function Record({ game, seek }: Pick<Props, "game" | "seek">) {
         ["末尾", moves.length, "M18 5v14M6 5l8 7-8 7"]
     ] as const;
     return (
-        <section className="flex min-h-0 w-48 flex-1 flex-col gap-1">
+        <section className="flex min-h-0 min-w-0 flex-1 flex-col gap-1">
             <h2 className="flex items-center justify-between">
                 棋譜{" "}
                 <small>
@@ -80,43 +97,100 @@ function Record({ game, seek }: Pick<Props, "game" | "seek">) {
     );
 }
 
-export default function SideMenu({ game, seek, busy, analyzing, playing, flipped, flip, reset, analyze }: Props) {
+export default function SideMenu({
+    game,
+    seek,
+    busy,
+    analyzing,
+    playing,
+    flipped,
+    flip,
+    reset,
+    analyze,
+    match,
+    moveNow,
+    importRecord,
+    status,
+    elapsed,
+    limit
+}: Props) {
+    const recordFile = useRef<HTMLInputElement>(null);
+    const searching = elapsed !== null;
     const canSearch = game.legal.some((m) => m !== "D");
-    const button =
-        "h-12 w-24 border border-black bg-gray-200 p-2 enabled:hover:bg-[lightsalmon] disabled:text-gray-400";
+    const button = "border border-black bg-gray-200 enabled:hover:bg-[lightsalmon] disabled:text-gray-400";
+    const stop = "border border-red-800 bg-red-700 text-white enabled:hover:bg-red-800 disabled:opacity-60";
     return (
-        <aside className="flex h-full gap-2 px-2 max-[800px]:h-52 max-[800px]:px-0">
-            <div className="flex flex-col gap-2">
-                <button className={button} disabled={playing || busy} onClick={reset}>
-                    リセット
-                </button>
-                <button
-                    className={
-                        analyzing
-                            ? "h-12 w-24 border border-red-800 bg-red-700 p-2 text-white hover:bg-red-800"
-                            : button
-                    }
-                    disabled={playing || busy || (!analyzing && !canSearch)}
-                    onClick={analyze}>
-                    {analyzing ? "検討終了" : "検討"}
-                </button>
-                <button className={button} aria-pressed={flipped} onClick={flip}>
-                    盤面反転
-                </button>
-                {game.outcome ? (
-                    <span
-                        className="w-24"
-                        role="status"
-                        title={game.repetition ?? (game.check ? "詰み" : "合法手なし")}>
-                        {game.outcome}
+        <aside
+            className="flex h-full min-w-0 flex-1 flex-col gap-2 pl-2 max-[800px]:h-[16.5rem] max-[800px]:flex-none
+                max-[800px]:pl-0">
+            <div
+                className="flex flex-wrap items-baseline justify-between gap-x-1 text-sm"
+                title={game.repetition ?? (game.outcome ? (game.check ? "詰み" : "合法手なし") : undefined)}>
+                <span role="status" className="font-bold">
+                    {status}
+                    {game.check && !game.outcome && "・王手"}
+                </span>
+                {searching && (
+                    <span className="tabular-nums">
+                        経過 {elapsed.toFixed(1)} 秒（{limit === null ? "上限なし" : "上限 " + limit + " 秒"}）
                     </span>
-                ) : (
-                    game.check && <span>王手</span>
                 )}
             </div>
-            <fieldset disabled={playing || busy} className="flex min-h-0">
-                <Record game={game} seek={seek} />
-            </fieldset>
+            <div className="grid min-h-0 flex-1 grid-cols-[9rem_minmax(0,1fr)] gap-2">
+                <div
+                    className="flex flex-col gap-2 text-[17px] max-[800px]:gap-1 max-[800px]:text-base [&>button]:h-12
+                        max-[800px]:[&>button]:h-9">
+                    <button
+                        className={
+                            playing
+                                ? stop
+                                : `border border-blue-900 bg-blue-800 text-white enabled:hover:bg-blue-900
+                                    disabled:bg-slate-400`
+                        }
+                        disabled={playing ? busy && !searching : busy || analyzing || !canSearch}
+                        onClick={match}>
+                        {playing ? "対局中断" : "対局開始"}
+                    </button>
+                    {playing && searching ? (
+                        <button className={button} disabled={!moveNow} onClick={moveNow}>
+                            今すぐ指す
+                        </button>
+                    ) : (
+                        <button
+                            className={analyzing ? stop : button}
+                            disabled={playing || busy || (!analyzing && !canSearch)}
+                            onClick={analyze}>
+                            {analyzing ? "検討終了" : "検討"}
+                        </button>
+                    )}
+                    <button className={button} aria-pressed={flipped} onClick={flip}>
+                        盤面反転
+                    </button>
+                    <button className={button} disabled={playing || busy} onClick={reset}>
+                        リセット
+                    </button>
+                    <input
+                        hidden
+                        ref={recordFile}
+                        type="file"
+                        accept=".json,application/json"
+                        onChange={(event) => {
+                            const file = event.target.files?.[0];
+                            event.target.value = "";
+                            if (file) void importRecord(file);
+                        }}
+                    />
+                    <button className={button} disabled={playing || busy} onClick={() => recordFile.current?.click()}>
+                        棋譜インポート
+                    </button>
+                    <button className={button} onClick={() => exportRecord(game)}>
+                        棋譜エクスポート
+                    </button>
+                </div>
+                <fieldset disabled={playing || busy} className="flex min-h-0 min-w-0">
+                    <Record game={game} seek={seek} />
+                </fieldset>
+            </div>
         </aside>
     );
 }

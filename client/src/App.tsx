@@ -15,17 +15,6 @@ import { useSelector } from "./utils/store";
 type ActiveSearch = { controller: AbortController; id?: number; stopping?: boolean };
 type Result = Analysis & { at: number; side: string; final: boolean };
 
-function exportRecord({ startpos, moves, evaluations }: Game) {
-    const search_values = evaluations.map((score) => score.search_value);
-    const json = JSON.stringify({ startpos, moves, search_values }, null, 2);
-    const url = URL.createObjectURL(new Blob([json], { type: "application/json" }));
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "alex-" + new Date().toISOString().slice(0, 19).replace(/:/g, "-") + "Z.json";
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 function App() {
     const game = useSelector((state) => state.position);
     const dispatch = useDispatch();
@@ -59,7 +48,6 @@ function App() {
     const analysisTask = useRef<Promise<void> | null>(null);
     const analyzedRevision = useRef<number | null>(null);
     const limit = playing ? matchSettings.time : analysisSettings.time;
-    const recordFile = useRef<HTMLInputElement>(null);
     const mfen = game?.mfen;
     const position = useMemo(() => (mfen ? new Position(mfen) : null), [mfen]);
     const side = position?.side ?? Side.None;
@@ -311,68 +299,6 @@ function App() {
     const outcome = game.outcome ?? game.repetition ?? (!game.legal.length ? "合法手なし" : null);
     return (
         <main className="flex h-full flex-col">
-            <header
-                className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-slate-300 bg-white px-3 py-2
-                    text-sm">
-                <button
-                    className={
-                        "rounded px-3 py-1.5 text-white disabled:bg-slate-400 " +
-                        (playing ? "bg-red-700 enabled:hover:bg-red-800" : "bg-blue-800 enabled:hover:bg-blue-900")
-                    }
-                    disabled={playing ? busy && !searching : busy || analyzing || !!outcome}
-                    onClick={() => {
-                        if (!playing) return setDialog(matchSettings);
-                        search.current?.controller.abort();
-                        setError("");
-                        setResult(null);
-                        setPlaying(false);
-                        setElapsed(null);
-                    }}>
-                    {playing ? "対局中断" : "対局開始"}
-                </button>
-                {playing && searching && (
-                    <button
-                        className="rounded border border-blue-800 px-3 py-1.5 text-blue-900 disabled:opacity-50"
-                        disabled={!result}
-                        onClick={stopSearch}>
-                        今すぐ指す
-                    </button>
-                )}
-                <span role="status" className="tabular-nums">
-                    {outcome || (playing ? turn + "番（" + player + "）" : analyzing ? analysisStatus : "自由操作")}
-                    {searching &&
-                        " ・ 経過 " +
-                            elapsed.toFixed(1) +
-                            " 秒（" +
-                            (limit === null ? "上限なし" : "上限 " + limit + " 秒") +
-                            "）"}
-                </span>
-                <div className="ml-auto flex gap-2">
-                    <input
-                        hidden
-                        ref={recordFile}
-                        type="file"
-                        accept=".json,application/json"
-                        onChange={(event) => {
-                            const file = event.target.files?.[0];
-                            event.target.value = "";
-                            if (file) void importRecord(file);
-                        }}
-                    />
-                    <button
-                        className="rounded border border-slate-400 px-2 py-1 enabled:hover:bg-slate-100
-                            disabled:text-gray-400"
-                        disabled={playing || busy}
-                        onClick={() => recordFile.current?.click()}>
-                        棋譜をインポート
-                    </button>
-                    <button
-                        className="rounded border border-slate-400 px-2 py-1 hover:bg-slate-100"
-                        onClick={() => exportRecord(game)}>
-                        棋譜をエクスポート
-                    </button>
-                </div>
-            </header>
             {(!game.notation || result?.variations.some((line) => !line.positions)) && (
                 <p className="bg-amber-100 px-3 py-1 text-sm">
                     読み筋再生を使うには、必要な棋譜をエクスポートしてからサーバーを更新し、再読み込みしてください。
@@ -421,6 +347,22 @@ function App() {
                             busy={busy}
                             analyzing={analyzing}
                             reset={reset}
+                            importRecord={importRecord}
+                            status={
+                                outcome ||
+                                (playing ? turn + "番（" + player + "）" : analyzing ? analysisStatus : "自由操作")
+                            }
+                            elapsed={elapsed}
+                            limit={limit}
+                            match={() => {
+                                if (!playing) return setDialog(matchSettings);
+                                search.current?.controller.abort();
+                                setError("");
+                                setResult(null);
+                                setPlaying(false);
+                                setElapsed(null);
+                            }}
+                            moveNow={result ? stopSearch : undefined}
                             analyze={() => {
                                 if (!analyzing) return setDialog(analysisSettings);
                                 void run(async () => {
