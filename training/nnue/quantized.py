@@ -4,7 +4,6 @@ import struct
 import subprocess
 
 import numpy as np
-
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -32,7 +31,10 @@ def prepare(x, trainer, threats):
             local = local[..., :20 + end]
         rows.append(torch.cat([batch, torch.from_numpy(local.astype(np.int32))], -1))
     length = max(row.shape[-1] for row in rows)
-    return torch.cat([F.pad(row, (0, length - row.shape[-1]), value=THREAT_ROWS) for row in rows])
+    packed = torch.full((len(x), 2, length), THREAT_ROWS, dtype=x.dtype)
+    for dst, row in zip(packed.split(16384), rows):
+        dst[..., :row.shape[-1]] = row
+    return packed
 
 
 def crown_features(x):
@@ -77,9 +79,10 @@ def nonlinear(x):
 
 
 class IntegerNetwork(nn.Module):
-    def __init__(self, stage):
+    def __init__(self, stage, context_scale=1.0):
         super().__init__()
         self.stage = STAGES.index(stage)
+        self.context_scale = context_scale
         self.width = {3: 448, 4: 384}.get(self.stage, FT)
         if self.stage == 4:
             self.threats = nn.Parameter(torch.randn(THREAT_ROWS, 64) * 0.01)
@@ -98,7 +101,11 @@ class IntegerNetwork(nn.Module):
                                      nn.Linear(outputs, 1)])
 
     def embedding(self):
-        return weight(self.feature + F.pad(self.common[self.groups], (0, 0, 0, len(self.feature) - 1344)), Q, 32767)
+        # Conditioned rows can all change together on one crown move. Scale
+        # their initialization and effective learning rate before quantization.
+        absolute = self.feature[:1478] + F.pad(self.common[self.groups], (0, 0, 0, 134))
+        context = self.feature[1478:] * self.context_scale
+        return weight(torch.cat([absolute, context]), Q, 32767)
 
     def dense(self, i, x):
         layer = self.layers[i]

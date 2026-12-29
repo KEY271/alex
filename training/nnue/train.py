@@ -8,10 +8,11 @@ import time
 from pathlib import Path
 
 import numpy as np
-from quantized import IntegerNetwork, STAGES, prepare
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+from quantized import IntegerNetwork, STAGES, prepare
 
 INPUTS = 1478
 ACTIVE = 40  # 32 pieces, four loose arrows, two crowns, two transfer counters
@@ -116,14 +117,12 @@ def train(args, dataset=None):
     torch.manual_seed(args.seed)
     torch.set_num_threads(args.threads)
     device = torch.device(args.device)
-    x, stats = load(args.dataset) if dataset is None else dataset
+    x, stats = training_data(args.dataset, args) if dataset is None else dataset
     # Split on the host before transferring the data to the accelerator.
     valid, limit = stats[0], stats[5]
     train = torch.where(valid == 0)[0].to(device)
     val = torch.where(valid == 1)[0].to(device)
     test_result = torch.where((valid == 1) & (limit == 0))[0].to(device)
-    if args.arch in ("royal", "threats"):
-        x = prepare(x, args.trainer, args.arch == "threats")
     x = x.to(device)
     _, result, score, _, static, limit = stats.to(device)
     print(f"Device {device}, batch size {args.batch_size}", flush=True)
@@ -134,7 +133,8 @@ def train(args, dataset=None):
     temperature = args.temperature
     teacher = torch.sigmoid(score / temperature)
     y = torch.where(limit.bool(), teacher, torch.lerp(result, teacher, args.mix))
-    net = (Network() if args.arch == "legacy" else IntegerNetwork(args.arch)).to(device)
+    net = (Network() if args.arch == "legacy"
+           else IntegerNetwork(args.arch, args.context_scale)).to(device)
     opt = torch.optim.AdamW([
         {"params": [net.feature], "lr": args.feature_lr},
         {"params": [p for p in net.parameters() if p is not net.feature], "lr": 0.002}
@@ -183,12 +183,25 @@ def train(args, dataset=None):
         write_reference(args.check, net, x, val, temperature)
 
 
+def architecture_args(parser):
+    parser.add_argument("--trainer", type=Path, default=Path("target/release/alex-trainer"))
+    parser.add_argument("--context-scale", type=float, default=1.0,
+                        help="Scale bucket and relative embeddings before quantization")
+    parser.add_argument("--arch", choices=["legacy", *STAGES], default="legacy")
+
+
+def training_data(path, args):
+    x, stats = load(path)
+    if args.arch in ("royal", "threats"):
+        x = prepare(x, args.trainer, args.arch == "threats")
+    return x, stats
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--trainer", type=Path, default=Path("target/release/alex-trainer"))
-    parser.add_argument("--arch", choices=["legacy", *STAGES], default="legacy")
+    architecture_args(parser)
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu",
                         help="Use cuda for ROCm and NVIDIA GPUs")
     parser.add_argument("--batch-size", type=int, default=BATCH)
@@ -203,7 +216,8 @@ def parse_args(argv=None):
     parser.add_argument("--checkpoint-dir", type=Path,
                         help="Save each epoch and optional references in a new directory")
     args = parser.parse_args(argv)
-    if (args.batch_size < 1 or args.epochs < 1 or args.threads < 1 or not 0 <= args.mix <= 1
+    if (not 0 <= args.context_scale <= 1 or not 0 <= args.mix <= 1
+            or args.batch_size < 1 or args.epochs < 1 or args.threads < 1
             or not 0 < args.temperature < math.inf or not 0 < args.feature_lr < math.inf):
         parser.error("Invalid training parameters")
     return args
