@@ -2,6 +2,21 @@
 use super::{Side, INPUTS, WORDS};
 use std::io::{Cursor, Read};
 
+const CROWN_ROWS: usize = INPUTS + 8 * 1344 + 20 * 225;
+
+fn bucket(crown: usize) -> usize {
+    match crown / 8 {
+        0 => crown % 8,
+        1 => 4 + crown % 8 / 2,
+        2 | 3 => 6,
+        _ => 7,
+    }
+}
+
+fn relative(c: usize, i: usize) -> usize {
+    INPUTS + 8 * 1344 + i / 64 * 225 + (i % 64 / 8 + 7 - c / 8) * 15 + i % 8 + 7 - c % 8
+}
+
 const FT: usize = 512;
 const Q: i32 = 4096;
 const DENSE: i32 = 256 * 255;
@@ -87,11 +102,12 @@ impl Model {
         let mut r = Cursor::new(data);
         let stage = u32::from_le_bytes(bytes(&mut r)?);
         let scale = f32::from_le_bytes(bytes(&mut r)?);
-        if stage > 1 || !(0.0..=1e6).contains(&scale) || scale == 0.0 {
+        if stage > 2 || !(0.0..=1e6).contains(&scale) || scale == 0.0 {
             return Err("Invalid NNUE2 header");
         }
-        let mut rows = Vec::with_capacity(INPUTS);
-        for _ in 0..=INPUTS {
+        let count = if stage >= 2 { CROWN_ROWS } else { INPUTS };
+        let mut rows = Vec::with_capacity(count + 1);
+        for _ in 0..=count {
             let mut row = [0; FT];
             for w in &mut row {
                 *w = i16::from_le_bytes(bytes(&mut r)?);
@@ -117,16 +133,20 @@ impl Model {
     pub(super) fn accumulator(&self) -> Accumulator<'_> {
         Accumulator {
             net: self,
-            active: [[0; WORDS]; 2],
-            sums: [self.bias; 2],
+            tables: std::array::from_fn(|_| None),
         }
     }
 }
 
+struct Entry {
+    active: [u64; WORDS],
+    sum: [i32; FT],
+}
+
 pub(super) struct Accumulator<'a> {
     net: &'a Model,
-    active: [[u64; WORDS]; 2],
-    sums: [[i32; FT]; 2],
+    // Finny tables keyed by color and exact normalized crown, not its coarse bucket.
+    tables: [Option<Box<Entry>>; 64],
 }
 
 impl Accumulator<'_> {
@@ -139,19 +159,53 @@ impl Accumulator<'_> {
             .into_iter()
             .zip(input.chunks_exact_mut(FT))
         {
+            let conditioned = self.net.stage >= 2;
+            let c = if conditioned {
+                indices
+                    .iter()
+                    .find(|&&i| (1344..1408).contains(&i))
+                    .ok_or("Missing crown")?
+                    - 1344
+            } else {
+                0
+            };
+            let flip = if c % 8 >= 4 { 7 } else { 0 };
+            let c = c ^ flip;
+            let slot = color as usize * 32 + c / 8 * 4 + c % 8;
+            let entry = self.tables[slot].get_or_insert_with(|| {
+                Box::new(Entry {
+                    active: [0; WORDS],
+                    sum: self.net.bias,
+                })
+            });
             let mut next = [0u64; WORDS];
             for &i in indices {
+                let i = if i < 1280 || (1344..1472).contains(&i) {
+                    i ^ flip
+                } else {
+                    i
+                };
                 next[i / 64] |= 1 << (i % 64);
             }
-            let sum = &mut self.sums[color as usize];
-            let active = &mut self.active[color as usize];
+            let sum = &mut entry.sum;
+            let active = &mut entry.active;
             for (i, &bits) in next.iter().enumerate() {
                 let mut diff = bits ^ active[i];
                 while diff != 0 {
                     let j = diff.trailing_zeros() as usize;
                     let sign = if bits & (1 << j) != 0 { 1 } else { -1 };
-                    for (v, w) in sum.iter_mut().zip(&self.net.rows[i * 64 + j]) {
-                        *v += sign * i32::from(*w);
+                    let idx = i * 64 + j;
+                    let mut add = |row: usize| {
+                        for (v, w) in sum.iter_mut().zip(&self.net.rows[row]) {
+                            *v += sign * i32::from(*w);
+                        }
+                    };
+                    add(idx);
+                    if conditioned && idx < 1344 {
+                        add(INPUTS + bucket(c) * 1344 + idx);
+                    }
+                    if conditioned && idx < 1280 {
+                        add(relative(c, idx));
                     }
                     diff &= diff - 1;
                 }

@@ -9,7 +9,25 @@ from torch.nn import functional as F
 FT = 512
 Q = 4096
 DENSE = 256 * 255
-STAGES = ["wide", "pair"]
+STAGES = ["wide", "pair", "crown"]
+CROWN_ROWS = 1478 + 8 * 1344 + 20 * 225
+
+
+def crown_features(x):
+    """Share absolute, bucket and exact relative terms across both views."""
+    crown = torch.where((x >= 1344) & (x < 1408), x - 1344, 0).sum(-1, keepdim=True)
+    flip = (crown % 8 >= 4) * 7
+    c = crown ^ flip
+    x = torch.where((x < 1280) | ((x >= 1344) & (x < 1472)), x ^ flip, x)
+    file, rank = c % 8, c // 8
+    bucket = torch.where(rank == 0, file, torch.where(
+        rank == 1, 4 + file // 2, torch.where(rank < 4, 6, 7)))
+    kp = 1478 + bucket * 1344 + x
+    delta = (x % 64 // 8 + 7 - rank) * 15 + x % 8 + 7 - file
+    relative = 1478 + 8 * 1344 + (x // 64) * 225 + delta
+    return torch.cat([torch.where(x < 1478, x, CROWN_ROWS),
+                      torch.where(x < 1344, kp, CROWN_ROWS),
+                      torch.where(x < 1280, relative, CROWN_ROWS)], dim=-1)
 
 
 def rounded(x):
@@ -40,7 +58,7 @@ class IntegerNetwork(nn.Module):
     def __init__(self, stage):
         super().__init__()
         self.stage = STAGES.index(stage)
-        self.feature = nn.Parameter(torch.randn(1478, FT) * 0.01)
+        self.feature = nn.Parameter(torch.randn(CROWN_ROWS if self.stage >= 2 else 1478, FT) * 0.01)
         self.common = nn.Parameter(torch.randn(32, FT) * 0.01)
         groups = [i // 64 for i in range(1280)]
         for side in range(2):
@@ -53,7 +71,7 @@ class IntegerNetwork(nn.Module):
                                      nn.Linear(outputs, 1)])
 
     def embedding(self):
-        return weight(self.feature + F.pad(self.common[self.groups], (0, 0, 0, 134)), Q, 32767)
+        return weight(self.feature + F.pad(self.common[self.groups], (0, 0, 0, len(self.feature) - 1344)), Q, 32767)
 
     def dense(self, i, x):
         layer = self.layers[i]
@@ -62,6 +80,8 @@ class IntegerNetwork(nn.Module):
         return F.linear(x, w, b)
 
     def forward(self, x):
+        if self.stage >= 2:
+            x = crown_features(x)
         w = self.embedding()
         sums = F.embedding_bag(x.flatten(0, 1), F.pad(w, (0, 0, 0, 1)), mode="sum",
                                padding_idx=len(w)) + weight(self.bias, Q, 32767)
