@@ -151,6 +151,8 @@ The current engine reports `nodes: 16`, `nodes: 256`, and `nodes: 4918` from the
 
 ### Search diagnostics
 
+See [timed search experiments](search-experiments.md) for the stage comparisons and the quiescence regression.
+
 Use `position startpos moves` followed by `go 5 stats` in the CLI. The optional `info stats` line contains JSON. The best-move API exposes the same `iterations`, `nodes`, `rates` and `stats` fields. Rates are fractions from zero to one or `null` when the denominator is zero. Each completed iteration records depth, selective depth, nodes spent at that depth (including retries) and cumulative nodes. The aggregate counters include interrupted work. Use the following ratios when the denominator is nonzero.
 
 | Metric | Numerator | Denominator |
