@@ -2,12 +2,15 @@ mod dataset;
 mod geometry;
 
 use alex::{
-    eval::{Evaluator, DEFAULT, STAGE3},
+    eval::{Evaluator, DEFAULT, STAGE3, STAGE5},
     movegen::{GenType, MoveList},
     nnue::Network,
     position::{Position, Repetition},
     search::{search_candidates, search_nodes},
-    types::{move_to_mfen, Move, Side, Value as Score},
+    types::{
+        get_from, get_move_type, get_to, is_demise, move_to_mfen, Move, MoveType, Side,
+        Value as Score,
+    },
 };
 use rand::{
     distributions::{Distribution, WeightedIndex},
@@ -84,13 +87,62 @@ fn sample(candidates: &[(Move, Score)], rng: &mut Xoshiro256StarStar) -> Option<
     Some(candidates[i].0)
 }
 
-fn play(seed: u64, nodes: u64, black: &Evaluator, white: &Evaluator, diversify: bool) -> Value {
+#[derive(Clone, Copy, PartialEq)]
+enum Policy {
+    Arena,
+    Stage5,
+    Diverse,
+}
+
+// Every seed group contains one validation game and four training games.
+// Keep the profile independent of the split and of worker scheduling.
+fn profile(seed: u64) -> u64 {
+    (seed / 5) % 5
+}
+
+fn opening_move(p: &Position, list: &MoveList, rng: &mut Xoshiro256StarStar, group: u64) -> Move {
+    let moves = list.slice(0);
+    let weights = moves.iter().map(|m| {
+        let mv = m.mv;
+        let kind = get_move_type(mv);
+        let crown = kind == MoveType::Normal && get_from(mv) == p.crown_sq(p.side);
+        let advance = if crown {
+            let from = get_from(mv) as usize / 8;
+            let to = get_to(mv) as usize / 8;
+            if p.side == Side::Black {
+                to > from
+            } else {
+                to < from
+            }
+        } else {
+            false
+        };
+        match group {
+            2 if advance && !is_demise(mv) => 60,
+            2 if crown && !is_demise(mv) => 15,
+            3 if is_demise(mv) => 4,
+            4 if matches!(kind, MoveType::Shoot | MoveType::Return | MoveType::Supply) => 10,
+            _ if is_demise(mv) && group != 0 => 1,
+            _ => 3,
+        }
+    });
+    moves[WeightedIndex::new(weights).unwrap().sample(rng)].mv
+}
+
+fn play(seed: u64, nodes: u64, black: &Evaluator, white: &Evaluator, policy: Policy) -> Value {
+    let diversify = policy != Policy::Arena;
+    let diverse = policy == Policy::Diverse;
+    let group = profile(seed);
     let mut p: Position = START.parse().unwrap();
     let mut rng = Xoshiro256StarStar::seed_from_u64(seed);
     let mut moves = Vec::new();
     let mut fallbacks = 0;
     let mut sampled = Vec::new();
-    let opening = if diversify { 4 } else { OPENING };
+    let opening = match policy {
+        Policy::Arena => OPENING,
+        Policy::Stage5 => 4,
+        Policy::Diverse => [4, 12, 20, 8, 16][group as usize],
+    };
     let (score, reason) = loop {
         let list = legal(&p);
         if list.size == 0 {
@@ -111,9 +163,18 @@ fn play(seed: u64, nodes: u64, black: &Evaluator, white: &Evaluator, diversify: 
         let model = if p.side == Side::Black { black } else { white };
         let ply = moves.len();
         let selected = if ply < opening {
-            Some(list.at(rng.gen_range(0..list.size)).mv)
-        } else if diversify && (ply < 16 || (ply < 40 && rng.gen_bool(0.1))) {
-            let top = search_candidates(&mut p, nodes, if ply < 16 { 4 } else { 3 }, model);
+            Some(if diverse && group >= 2 {
+                opening_move(&p, &list, &mut rng, group)
+            } else {
+                list.at(rng.gen_range(0..list.size)).mv
+            })
+        } else if diversify
+            && (ply < opening + 12
+                || (ply < opening + 36 && rng.gen_bool(0.1))
+                || (diverse && group != 0 && ply < 160 && rng.gen_bool(0.05)))
+        {
+            let top =
+                search_candidates(&mut p, nodes, if ply < opening + 12 { 4 } else { 3 }, model);
             let mv = sample(&top, &mut rng);
             if mv.is_some() {
                 sampled.push(ply);
@@ -142,6 +203,10 @@ fn play(seed: u64, nodes: u64, black: &Evaluator, white: &Evaluator, diversify: 
         p.do_move(mv, None);
     };
     let mut game = json!({"seed":seed,"nodes":nodes,"opening":opening,"moves":moves,"black_score":score,"reason":reason,"fallbacks":fallbacks});
+    if diverse {
+        game["profile"] = json!(group);
+        game["teacher"] = json!("stage5");
+    }
     if diversify {
         game["sampled"] = json!(sampled);
     }
@@ -206,14 +271,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         };
     }
     let usage = concat!(
-        "alex-trainer selfplay|generate GAMES NODES SEED THREADS | ",
+        "alex-trainer selfplay|generate|diverse GAMES NODES SEED THREADS | ",
         "arena PAIRS NODES SEED THREADS MODEL [OPPONENT] | ",
         "label GAMES.jsonl NODES THREADS | check NETWORK REFERENCES.jsonl | ",
         "geometry [threats] | extract GAMES.jsonl [WEIGHTS.json]"
     );
     let candidate = match args.first().map(String::as_str) {
         Some("arena") if matches!(args.len(), 6 | 7) => Some(model(&args[5])?),
-        Some("selfplay" | "generate") if args.len() == 5 => None,
+        Some("selfplay" | "generate" | "diverse") if args.len() == 5 => None,
         _ => return Err(usage.into()),
     };
     let games = args[1].parse::<usize>()?;
@@ -226,7 +291,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let candidate = candidate.as_ref();
     let opponent = args.get(6).map(|path| model(path)).transpose()?;
     let opponent = opponent.as_ref().unwrap_or_else(|| &DEFAULT);
-    let diversify = args[0] == "generate";
+    let policy = match args[0].as_str() {
+        "generate" => Policy::Stage5,
+        "diverse" => Policy::Diverse,
+        _ => Policy::Arena,
+    };
     thread::scope(|scope| {
         for t in 0..threads {
             thread::Builder::new()
@@ -238,13 +307,17 @@ fn main() -> Result<(), Box<dyn Error>> {
                             for (color, black, white) in
                                 [("b", model, opponent), ("w", opponent, model)]
                             {
-                                let mut game = play(seed, nodes, black, white, false);
+                                let mut game = play(seed, nodes, black, white, Policy::Arena);
                                 game["candidate"] = json!(color);
                                 println!("{game}");
                             }
                         } else {
-                            let player = if diversify { &STAGE3 } else { &DEFAULT };
-                            println!("{}", play(seed, nodes, player, player, diversify));
+                            let player = match policy {
+                                Policy::Stage5 => &STAGE3,
+                                Policy::Diverse => &STAGE5,
+                                Policy::Arena => &DEFAULT,
+                            };
+                            println!("{}", play(seed, nodes, player, player, policy));
                         }
                     }
                 })
@@ -269,8 +342,8 @@ mod tests {
 
     #[test]
     fn recorded_game_replays_and_is_repeatable() {
-        let game = play(1003, 2000, &DEFAULT, &DEFAULT, false);
-        assert_eq!(game, play(1003, 2000, &DEFAULT, &DEFAULT, false));
+        let game = play(1003, 2000, &DEFAULT, &DEFAULT, Policy::Arena);
+        assert_eq!(game, play(1003, 2000, &DEFAULT, &DEFAULT, Policy::Arena));
         let mut p: Position = START.parse().unwrap();
         for text in game["moves"].as_array().unwrap() {
             let mv = p.read_move(text.as_str().unwrap().to_owned()).unwrap();
