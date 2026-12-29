@@ -12,10 +12,26 @@ import torch
 from torch.nn import functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "nnue"))
-from train import Network, mirror_files, training_data, write_reference, evaluate, load
+from train import Network, mirror_files, write_reference, evaluate, load
 from quantized import IntegerNetwork, STAGES, prepare
 
 TEMPERATURE = 2804.173
+
+
+def load_shard(path):
+    """Share the decoded inputs across the seven runs and validation passes."""
+    stat = path.stat()
+    cache = path.with_suffix(".npz")
+    key = [stat.st_size, stat.st_mtime_ns]
+    if cache.exists():
+        with np.load(cache) as data:
+            if data["source"].tolist() == key:
+                return torch.from_numpy(data["x"].astype(np.int32)), torch.from_numpy(data["stats"])
+    x, stats = load(path)
+    temp = cache.with_suffix(".partial.npz")
+    np.savez(temp, source=key, x=x.numpy().astype(np.uint16), stats=stats.numpy())
+    temp.replace(cache)
+    return x, stats
 
 
 def objective(stats):
@@ -33,7 +49,7 @@ def snapshot(net, x, val, path):
 def validate(net, files, args):
     totals = np.zeros(6)
     for path in files:
-        x, stats = load(path)
+        x, stats = load_shard(path)
         idx = torch.where(stats[0] == 1)[0]
         if not len(idx):
             continue
@@ -74,7 +90,9 @@ def train(args):
     args.out.mkdir(exist_ok=True, parents=True)
     snapshots = {math.ceil(len(files)*p/100): p for p in (25, 50, 100)}
     for i, path in enumerate(files, 1):
-        x, stats = training_data(path, args)
+        x, stats = load_shard(path)
+        if args.arch in ("royal", "threats"):
+            x = prepare(x, args.trainer, args.arch == "threats")
         train_ids = torch.where(stats[0] == 0)[0]
         val = torch.where(stats[0] == 1)[0].to(args.device)
         x = x.to(args.device)

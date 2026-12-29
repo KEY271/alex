@@ -138,6 +138,7 @@ fn play(seed: u64, nodes: u64, black: &Evaluator, white: &Evaluator, policy: Pol
     let mut moves = Vec::new();
     let mut fallbacks = 0;
     let mut sampled = Vec::new();
+    let mut searches = Vec::new();
     let opening = match policy {
         Policy::Arena => OPENING,
         Policy::Stage5 => 4,
@@ -162,6 +163,7 @@ fn play(seed: u64, nodes: u64, black: &Evaluator, white: &Evaluator, policy: Pol
         }
         let model = if p.side == Side::Black { black } else { white };
         let ply = moves.len();
+        let mut search = None;
         let selected = if ply < opening {
             Some(if diverse && group >= 2 {
                 opening_move(&p, &list, &mut rng, group)
@@ -181,8 +183,14 @@ fn play(seed: u64, nodes: u64, black: &Evaluator, white: &Evaluator, policy: Pol
             }
             mv
         } else {
-            search_nodes(&mut p, nodes, model).map(|info| info.mv)
+            search_nodes(&mut p, nodes, model).map(|info| {
+                search = Some((info.value, info.depth));
+                info.mv
+            })
         };
+        if diverse {
+            searches.push(search);
+        }
         let mv = selected.unwrap_or_else(|| {
             // No completed iteration. Use a deterministic one-ply static search.
             fallbacks += 1;
@@ -206,6 +214,7 @@ fn play(seed: u64, nodes: u64, black: &Evaluator, white: &Evaluator, policy: Pol
     if diverse {
         game["profile"] = json!(group);
         game["teacher"] = json!("stage5");
+        game["searches"] = json!(searches);
     }
     if diversify {
         game["sampled"] = json!(sampled);
@@ -296,29 +305,35 @@ fn main() -> Result<(), Box<dyn Error>> {
         "diverse" => Policy::Diverse,
         _ => Policy::Arena,
     };
+    // Long games otherwise stall the entire shard after other workers finish.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
     thread::scope(|scope| {
-        for t in 0..threads {
+        for _ in 0..threads {
+            let next = &next;
             thread::Builder::new()
                 .stack_size(16 << 20)
-                .spawn_scoped(scope, move || {
-                    for id in (t..games).step_by(threads) {
-                        let seed = seed + id as u64;
-                        if let Some(model) = candidate {
-                            for (color, black, white) in
-                                [("b", model, opponent), ("w", opponent, model)]
-                            {
-                                let mut game = play(seed, nodes, black, white, Policy::Arena);
-                                game["candidate"] = json!(color);
-                                println!("{game}");
-                            }
-                        } else {
-                            let player = match policy {
-                                Policy::Stage5 => &STAGE3,
-                                Policy::Diverse => &STAGE5,
-                                Policy::Arena => &DEFAULT,
-                            };
-                            println!("{}", play(seed, nodes, player, player, policy));
+                .spawn_scoped(scope, move || loop {
+                    let id = next.fetch_add(1, Ordering::Relaxed);
+                    if id >= games {
+                        break;
+                    }
+                    let seed = seed + id as u64;
+                    if let Some(model) = candidate {
+                        for (color, black, white) in
+                            [("b", model, opponent), ("w", opponent, model)]
+                        {
+                            let mut game = play(seed, nodes, black, white, Policy::Arena);
+                            game["candidate"] = json!(color);
+                            println!("{game}");
                         }
+                    } else {
+                        let player = match policy {
+                            Policy::Stage5 => &STAGE3,
+                            Policy::Diverse => &STAGE5,
+                            Policy::Arena => &DEFAULT,
+                        };
+                        println!("{}", play(seed, nodes, player, player, policy));
                     }
                 })
                 .unwrap();

@@ -42,7 +42,12 @@ class Stage6Tests(unittest.TestCase):
                     for i, reason, static in [(1, "no_moves", 0), (5, "limit", 0),
                                               (10, "no_moves", 2804.173)]])
         args = SimpleNamespace(arch="legacy", device="cpu")
-        result = validate(Network(), [self.path], args)
+        net = Network()
+        result = validate(net, [self.path], args)
+        self.assertEqual(result, validate(net, [self.path], args))
+        self.write([dict(seed=5, reason="limit", score=1, rows=[[True, 0, 1, 0, [0], [1]]])])
+        with self.assertRaisesRegex(ValueError, "Invalid validation"):
+            validate(net, [self.path], args)
         self.assertEqual((result["validation"], result["known"]), (2, 1))
         self.assertAlmostEqual(result["teacher_static_outcome_ce"], math.log1p(math.exp(-1)))
 

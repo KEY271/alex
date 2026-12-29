@@ -88,10 +88,19 @@ fn label(game: Value, nodes: u64) -> Result<Value> {
             }
         };
         if retain {
-            match search_nodes(&mut p, nodes, teacher) {
+            // Only a completed single-PV search at the same budget is reusable.
+            // Older records and sampled opening moves have no cached result.
+            let cached = if selected.is_some() && game["nodes"] == nodes {
+                serde_json::from_value::<Option<(i16, usize)>>(game["searches"][ply].clone())?
+            } else {
+                None
+            };
+            match cached.or_else(|| {
+                search_nodes(&mut p, nodes, teacher).map(|info| (info.value, info.depth))
+            }) {
                 None => incomplete += 1,
-                Some(info) if info.value.abs() >= VALUE_WIN => mates += 1,
-                Some(info) => {
+                Some((value, _)) if value.abs() >= VALUE_WIN => mates += 1,
+                Some((value, depth)) => {
                     let mut us = Vec::new();
                     let mut them = Vec::new();
                     features(&p, |a, b| {
@@ -100,8 +109,8 @@ fn label(game: Value, nodes: u64) -> Result<Value> {
                     });
                     rows.push(json!([
                         p.side == Side::Black,
-                        info.value,
-                        info.depth,
+                        value,
+                        depth,
                         teacher.evaluate(&p),
                         us,
                         them
@@ -160,9 +169,15 @@ mod tests {
         let game = play(1000011, 200, &STAGE5, &STAGE5, Policy::Diverse);
         assert_eq!(game["profile"], 2);
         assert_eq!(game["opening"], 20);
+        let mut original = game.clone();
+        original.as_object_mut().unwrap().remove("searches");
+        assert_eq!(
+            label(game.clone(), 200).unwrap(),
+            label(original.clone(), 200).unwrap()
+        );
         let rows = label(game.clone(), 400).unwrap();
         assert_eq!(rows["teacher"], "stage5");
         assert!(rows["rows"].as_array().unwrap().len() <= 128);
-        assert_eq!(rows, label(game, 400).unwrap());
+        assert_eq!(rows, label(original, 400).unwrap());
     }
 }
