@@ -1,5 +1,7 @@
 # NNUE experiments
 
+See [integer NNUE experiments](nnue-v2.md) for the staged training options and match results.
+
 The CLI and GUI use the embedded [Stage 5 network](../training/nnue/stage5.nnue) with a classical endgame adjustment. The trainer uses [Stage 3](../training/nnue/stage3.nnue) for `generate` and `label`. The original pilot's `selfplay` command and the default arena opponent use classical evaluation. Loading a network in Rust only requires the engine crate.
 
 ## Hybrid evaluation
