@@ -77,31 +77,12 @@ pub struct Iteration {
     pub seldepth: usize,
 }
 
-// These margins are in the evaluator's score units. Keep the classical
-// and raw neural profiles stable for training and model comparisons.
-#[derive(Clone, Copy)]
-struct SearchMargins {
-    aspiration: Value,
-    reverse_futility: Value,
-}
-
-impl SearchMargins {
-    fn for_evaluator(evaluator: &Evaluator) -> Self {
-        match evaluator {
-            Evaluator::Hybrid(_) => Self {
-                aspiration: 240,
-                reverse_futility: 360,
-            },
-            Evaluator::Classical(_) | Evaluator::Neural(_) => Self {
-                aspiration: 80,
-                reverse_futility: 220,
-            },
-        }
-    }
-}
+// See the timed parameter comparisons in docs/search-experiments.md.
+const ASPIRATION_HALF_WIDTH: Value = 80;
+const REVERSE_FUTILITY_PER_PLY: Value = 220;
+const REVERSE_FUTILITY_ADJUSTMENT: Value = 40;
 
 struct TimeKeeper<'a> {
-    margins: SearchMargins,
     visited: u64,
     static_scores: [Option<Value>; MAX_PLY],
     stats: SearchStats,
@@ -120,7 +101,6 @@ impl<'a> TimeKeeper<'a> {
     fn new(duration: Duration, evaluator: &'a Evaluator) -> Self {
         Self {
             evaluator,
-            margins: SearchMargins::for_evaluator(evaluator),
             visited: 0,
             static_scores: [None; MAX_PLY],
             stats: SearchStats::default(),
@@ -514,10 +494,10 @@ impl Node<'_> {
         let eval = timer.static_scores[self.ply].unwrap();
         let improving = self.improving(timer);
         let aggressive = self.cut_node && improving == Some(false);
-        let margin = timer.margins.reverse_futility
+        let margin = REVERSE_FUTILITY_PER_PLY
             + match improving {
-                Some(true) => 40,
-                _ if aggressive => -40,
+                Some(true) => REVERSE_FUTILITY_ADJUSTMENT,
+                _ if aggressive => -REVERSE_FUTILITY_ADJUSTMENT,
                 _ => 0,
             };
         if eval >= beta + margin * self.depth as Value {
@@ -815,7 +795,7 @@ fn search_iteration(
     node: Node<'_>,
     previous: Value,
 ) -> Option<(RootLines, usize)> {
-    let mut margin = context.timer.margins.aspiration;
+    let mut margin = ASPIRATION_HALF_WIDTH;
     let mut window = if node.depth < 4 {
         Window::FULL
     } else {
@@ -1582,25 +1562,20 @@ mod tests {
     }
 
     #[test]
-    fn reverse_futility_respects_evaluator_scale_and_cut_prediction() {
+    fn reverse_futility_scales_the_adjusted_margin_by_depth() {
         let p: Position = START.parse().unwrap();
-        let node = Node {
-            depth: 2,
-            ply: 3,
-            pv: &[],
-            cut_node: true,
-        };
-        for (evaluator, base, aspiration) in [
-            (&*HYBRID, 360, 240),
-            (&*DEFAULT, 220, 80),
-            (&*STAGE5, 220, 80),
-        ] {
-            let mut timer = TimeKeeper::new(Duration::MAX, evaluator);
-            assert_eq!(timer.margins.aspiration, aspiration);
-            for (previous, delta) in [(None, 0), (Some(-1), 40), (Some(1), -40)] {
+        let mut timer = TimeKeeper::new(Duration::MAX, &HYBRID);
+        timer.static_scores[3] = Some(0);
+        for depth in 1..=4 {
+            let node = Node {
+                depth,
+                ply: 3,
+                pv: &[],
+                cut_node: true,
+            };
+            for (previous, margin) in [(None, 220), (Some(-1), 260), (Some(1), 180)] {
                 timer.static_scores[1] = previous;
-                timer.static_scores[3] = Some(0);
-                let beta = -2 * (base + delta);
+                let beta = -(depth as Value) * margin;
                 let scout = |beta| Window {
                     alpha: beta - 1,
                     beta,
@@ -1739,7 +1714,7 @@ mod tests {
         ] {
             let mut p: Position = mfen.parse().unwrap();
             let mut context = training_context(1000, &HYBRID);
-            let beta = HYBRID.evaluate(&p) - context.timer.margins.reverse_futility;
+            let beta = HYBRID.evaluate(&p) - REVERSE_FUTILITY_PER_PLY;
             let value = search_node(
                 &mut p,
                 beta - width,
