@@ -53,7 +53,27 @@ fn activate(v: i32) -> u8 {
     ((v.clamp(0, DENSE) + 128) / 256) as u8
 }
 
+fn product(a: u8, b: u8) -> u8 {
+    ((u32::from(a) * u32::from(b) + 127) / 255) as u8
+}
+
+fn pair(input: &[u8], out: &mut [u8]) {
+    let (a, b) = input.split_at(out.len());
+    for ((v, &x), &y) in out.iter_mut().zip(a).zip(b) {
+        *v = product(x, y);
+    }
+}
+
+fn nonlinear(z: [i32; 32]) -> [u8; 64] {
+    let a = z.map(activate);
+    let mut h = [0; 64];
+    h[..32].copy_from_slice(&a);
+    h[32..].copy_from_slice(&a.map(|v| product(v, v)));
+    h
+}
+
 pub(super) struct Model {
+    stage: u32,
     scale: f32,
     rows: Vec<[i16; FT]>,
     bias: [i32; FT],
@@ -67,7 +87,7 @@ impl Model {
         let mut r = Cursor::new(data);
         let stage = u32::from_le_bytes(bytes(&mut r)?);
         let scale = f32::from_le_bytes(bytes(&mut r)?);
-        if stage != 0 || !(0.0..=1e6).contains(&scale) || scale == 0.0 {
+        if stage > 1 || !(0.0..=1e6).contains(&scale) || scale == 0.0 {
             return Err("Invalid NNUE2 header");
         }
         let mut rows = Vec::with_capacity(INPUTS);
@@ -80,12 +100,13 @@ impl Model {
         }
         let bias = rows.pop().unwrap().map(i32::from);
         let net = Self {
+            stage,
             scale,
             rows,
             bias,
-            first: Dense::read(&mut r, 2 * FT)?,
-            second: Dense::read(&mut r, 32)?,
-            output: Dense::read(&mut r, 32)?,
+            first: Dense::read(&mut r, if stage == 0 { 2 * FT } else { FT })?,
+            second: Dense::read(&mut r, if stage == 0 { 32 } else { 64 })?,
+            output: Dense::read(&mut r, if stage == 0 { 32 } else { 128 })?,
         };
         if r.position() != data.len() as u64 {
             return Err("Trailing NNUE data");
@@ -139,6 +160,20 @@ impl Accumulator<'_> {
             for (out, &v) in view.iter_mut().zip(sum.iter()) {
                 *out = ((v.clamp(0, Q) * 255 + Q / 2) / Q) as u8;
             }
+        }
+        if self.net.stage != 0 {
+            let mut paired = [0; FT];
+            for (src, dst) in input.chunks_exact(FT).zip(paired.chunks_exact_mut(FT / 2)) {
+                pair(src, dst);
+            }
+            let z = self.net.first.apply(&paired);
+            let a = nonlinear(z);
+            let b = nonlinear(self.net.second.apply(&a));
+            let mut joined = [0; 128];
+            joined[..64].copy_from_slice(&a);
+            joined[64..].copy_from_slice(&b);
+            let raw = self.net.output.apply(&joined)[0] + z[30] - z[31];
+            return Ok(raw as f32 / DENSE as f32 * self.net.scale);
         }
         let a = self.net.first.apply(&input).map(activate);
         let b = self.net.second.apply(&a).map(activate);

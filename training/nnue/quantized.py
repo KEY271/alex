@@ -9,7 +9,7 @@ from torch.nn import functional as F
 FT = 512
 Q = 4096
 DENSE = 256 * 255
-STAGES = ["wide"]
+STAGES = ["wide", "pair"]
 
 
 def rounded(x):
@@ -26,6 +26,16 @@ def activation(x, scale):
     return x / scale + (y - x / scale).detach()
 
 
+def pair(x):
+    a, b = x.chunk(2, dim=-1)
+    return activation(a * b, 255)
+
+
+def nonlinear(x):
+    h = activation(x, 256)
+    return torch.cat([h, activation(h * h, 255)], dim=-1)
+
+
 class IntegerNetwork(nn.Module):
     def __init__(self, stage):
         super().__init__()
@@ -38,7 +48,9 @@ class IntegerNetwork(nn.Module):
                 groups.extend([20 + side * 6 + kind] * count)
         self.register_buffer("groups", torch.tensor(groups))
         self.bias = nn.Parameter(torch.zeros(FT))
-        self.layers = nn.ModuleList([nn.Linear(1024, 32), nn.Linear(32, 32), nn.Linear(32, 1)])
+        inputs, hidden, outputs = (512, 64, 128) if self.stage else (1024, 32, 32)
+        self.layers = nn.ModuleList([nn.Linear(inputs, 32), nn.Linear(hidden, 32),
+                                     nn.Linear(outputs, 1)])
 
     def embedding(self):
         return weight(self.feature + F.pad(self.common[self.groups], (0, 0, 0, 134)), Q, 32767)
@@ -53,7 +65,14 @@ class IntegerNetwork(nn.Module):
         w = self.embedding()
         sums = F.embedding_bag(x.flatten(0, 1), F.pad(w, (0, 0, 0, 1)), mode="sum",
                                padding_idx=len(w)) + weight(self.bias, Q, 32767)
-        h = activation(sums.clamp(0, Q) * 255, Q).reshape(-1, FT * 2)
+        h = activation(sums.clamp(0, Q) * 255, Q)
+        if self.stage:
+            z = self.dense(0, pair(h).reshape(-1, FT))
+            a = nonlinear(z)
+            b = nonlinear(self.dense(1, a))
+            skip = z[:, 30] - z[:, 31]
+            return (self.dense(2, torch.cat([a, b], 1)).flatten() + skip) / DENSE
+        h = h.reshape(-1, FT * 2)
         for i in range(2):
             h = activation(self.dense(i, h), 256)
         return self.dense(2, h).flatten() / DENSE
