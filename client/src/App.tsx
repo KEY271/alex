@@ -12,6 +12,17 @@ import { useSelector } from "./utils/store";
 
 type Result = Analysis & { at: number; side: string };
 
+function exportRecord({ startpos, moves, evaluations }: Game) {
+    const search_values = evaluations.map((score) => score.search_value);
+    const json = JSON.stringify({ startpos, moves, search_values }, null, 2);
+    const url = URL.createObjectURL(new Blob([json], { type: "application/json" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "alex-" + new Date().toISOString().slice(0, 19).replace(/:/g, "-") + "Z.json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function PlayerSelect({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {
     return (
         <label>
@@ -38,6 +49,7 @@ function App() {
     const [white, setWhite] = useState("Alex");
     const [playing, setPlaying] = useState(false);
     const search = useRef<AbortController | null>(null);
+    const recordFile = useRef<HTMLInputElement>(null);
     const mfen = game?.mfen;
     const position = useMemo(() => (mfen ? new Position(mfen) : null), [mfen]);
     const side = position?.side ?? Side.None;
@@ -199,6 +211,17 @@ function App() {
     const reset = () => {
         if (window.confirm("棋譜を消去して初期局面に戻しますか？")) void run(() => change("board", {}));
     };
+    const importRecord = (file: File) =>
+        run(async () => {
+            let record: unknown;
+            try {
+                record = JSON.parse(await file.text());
+            } catch {
+                throw new Error("棋譜を読み込めません。JSON ファイルを選択してください。");
+            }
+            if (window.confirm("現在の棋譜を「" + file.name + "」の内容で置き換えますか？"))
+                await change("game", { record });
+        });
 
     const outcome =
         game.repetition ?? (!game.legal.length ? (game.check ? "詰み" : "合法手なし") + "・" + turn + "の負け" : "");
@@ -245,6 +268,31 @@ function App() {
                     {remaining !== null && " 探索中… 残り " + remaining.toFixed(1) + " 秒"}
                 </span>
                 {!valid && <span role="alert">考慮時間は 0.1〜100 秒で指定してください。</span>}
+                <div className="ml-auto flex gap-2">
+                    <input
+                        hidden
+                        ref={recordFile}
+                        type="file"
+                        accept=".json,application/json"
+                        onChange={(event) => {
+                            const file = event.target.files?.[0];
+                            event.target.value = "";
+                            if (file) void importRecord(file);
+                        }}
+                    />
+                    <button
+                        className="rounded border border-slate-400 px-2 py-1 enabled:hover:bg-slate-100
+                            disabled:text-gray-400"
+                        disabled={playing || busy}
+                        onClick={() => recordFile.current?.click()}>
+                        棋譜をインポート
+                    </button>
+                    <button
+                        className="rounded border border-slate-400 px-2 py-1 hover:bg-slate-100"
+                        onClick={() => exportRecord(game)}>
+                        棋譜をエクスポート
+                    </button>
+                </div>
             </header>
             <fieldset disabled={busy} aria-busy={busy} className="min-h-0 min-w-0 flex-1">
                 <Allotment vertical defaultSizes={[3, 1]}>

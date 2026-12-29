@@ -6,7 +6,11 @@ use alex::{
     search::search,
     types::{move_to_mfen, Move, Side, Value},
 };
-use axum::{extract::State, http::StatusCode, Json};
+use axum::{
+    extract::{rejection::JsonRejection, State},
+    http::StatusCode,
+    Json,
+};
 use serde::{Deserialize, Serialize};
 
 const INITIAL: &str = "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0";
@@ -124,6 +128,12 @@ impl Game {
     }
 
     fn play(&mut self, name: &str) -> Reply {
+        self.append(name)?;
+        self.revision += 1;
+        Ok(self.snapshot())
+    }
+
+    fn append(&mut self, name: &str) -> Result<(), Error> {
         let (_, mv) = self
             .legal()
             .into_iter()
@@ -135,8 +145,7 @@ impl Game {
         self.current += 1;
         self.evaluations.truncate(self.current);
         self.evaluations.push(Evaluation::new(&self.position));
-        self.revision += 1;
-        Ok(self.snapshot())
+        Ok(())
     }
 
     fn seek(&mut self, target: usize) -> Reply {
@@ -163,6 +172,54 @@ pub async fn get_game(State(state): State<Shared>) -> Json<Snapshot> {
     state.lock().unwrap().snapshot()
 }
 
+#[derive(Deserialize)]
+pub struct Import {
+    revision: u64,
+    record: Record,
+}
+
+#[derive(Deserialize)]
+struct Record {
+    startpos: String,
+    moves: Vec<String>,
+    search_values: Option<Vec<Option<Value>>>,
+}
+
+impl Record {
+    fn replay(self) -> Result<Game, Error> {
+        let mut game = Game::from_start(self.startpos, 0)?;
+        for name in self.moves {
+            game.append(&name)?;
+        }
+        if let Some(scores) = self.search_values {
+            if scores.len() != game.evaluations.len() {
+                return Err((StatusCode::BAD_REQUEST, "評価値の数が棋譜と一致しません。"));
+            }
+            for (evaluation, saved) in game.evaluations.iter_mut().zip(scores) {
+                evaluation.search_value = saved;
+            }
+        }
+        Ok(game)
+    }
+}
+
+pub async fn post_game(
+    State(state): State<Shared>,
+    body: Result<Json<Import>, JsonRejection>,
+) -> Reply {
+    let Json(Import { revision, record }) =
+        body.map_err(|_| (StatusCode::BAD_REQUEST, "棋譜ファイルの形式が不正です。"))?;
+    state.lock().unwrap().check_revision(Some(revision))?;
+    let mut next = tokio::task::spawn_blocking(move || record.replay())
+        .await
+        .map_err(|_| (StatusCode::BAD_REQUEST, "棋譜を再現できませんでした。"))??;
+    let mut game = state.lock().unwrap();
+    game.check_revision(Some(revision))?;
+    next.revision = revision + 1;
+    *game = next;
+    Ok(game.snapshot())
+}
+
 pub async fn get_board(State(state): State<Shared>) -> String {
     state.lock().unwrap().position.to_string()
 }
@@ -177,14 +234,20 @@ pub async fn post_board(State(state): State<Shared>, Json(setup): Json<Setup>) -
     let mut game = state.lock().unwrap();
     game.check_revision(setup.revision)?;
     let startpos = setup.mfen.unwrap_or_else(|| INITIAL.to_owned());
-    let position = startpos
-        .parse::<Position>()
-        .map_err(|_| (StatusCode::BAD_REQUEST, "局面が不正です。"))?;
-    if position.is_attacked(position.crown_sq(!position.side), !position.side) {
-        return Err((StatusCode::BAD_REQUEST, "相手の王に王手がかかっています。"));
-    }
-    *game = Game::new(startpos, position, game.revision + 1);
+    *game = Game::from_start(startpos, game.revision + 1)?;
     Ok(game.snapshot())
+}
+
+impl Game {
+    fn from_start(startpos: String, revision: u64) -> Result<Self, Error> {
+        let position = startpos
+            .parse::<Position>()
+            .map_err(|_| (StatusCode::BAD_REQUEST, "局面が不正です。"))?;
+        if position.is_attacked(position.crown_sq(!position.side), !position.side) {
+            return Err((StatusCode::BAD_REQUEST, "相手の王に王手がかかっています。"));
+        }
+        Ok(Game::new(startpos, position, revision))
+    }
 }
 
 #[derive(Deserialize)]
@@ -520,5 +583,63 @@ mod tests {
         assert_eq!(reset.current, 0);
         assert_eq!(reset.mfen, INITIAL);
         assert_eq!(get_game(State(state)).await.revision, reset.revision);
+    }
+
+    #[tokio::test]
+    async fn import_opens_final_position_and_restores_search_scores() {
+        let mut source = Game::default();
+        let transfer = source.play("D").unwrap();
+        let end = source.play("B1A3").unwrap();
+        let record = Record {
+            startpos: end.startpos.clone(),
+            moves: end.moves.clone(),
+            search_values: Some(vec![None, Some(123), None]),
+        };
+        let state = Arc::new(Mutex::new(Game::default()));
+        let restored = post_game(
+            State(state.clone()),
+            Ok(Json(Import {
+                record,
+                revision: 0,
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(restored.revision, 1);
+        assert_eq!(restored.current, 2);
+        assert_eq!(restored.mfen, end.mfen);
+        assert_eq!(restored.moves, end.moves);
+        assert_eq!(restored.evaluations[1].search_value, Some(123));
+        assert_eq!(
+            restored.evaluations[1].static_value,
+            transfer.evaluations[1].static_value
+        );
+        assert_eq!(state.lock().unwrap().seek(1).unwrap().mfen, transfer.mfen);
+    }
+
+    #[tokio::test]
+    async fn invalid_or_stale_import_preserves_the_entire_record() {
+        let state = Arc::new(Mutex::new(Game::default()));
+        let before = state.lock().unwrap().play("A2A3").unwrap();
+        let import = |revision, search_values, reply: &str| {
+            let record = Record {
+                startpos: INITIAL.into(),
+                moves: vec!["B1A3".into(), reply.into()],
+                search_values,
+            };
+            post_game(State(state.clone()), Ok(Json(Import { revision, record })))
+        };
+        assert_eq!(
+            import(0, None, "G7G6").await.err().unwrap().0,
+            StatusCode::CONFLICT
+        );
+        assert!(import(1, None, "A1A1").await.is_err());
+        assert!(import(1, Some(vec![]), "G7G6").await.is_err());
+        let after = get_game(State(state)).await;
+        assert_eq!(after.revision, before.revision);
+        assert_eq!(after.moves, before.moves);
+        assert_eq!(after.current, before.current);
+        assert_eq!(after.evaluations, before.evaluations);
+        assert_eq!(after.mfen, before.mfen);
     }
 }

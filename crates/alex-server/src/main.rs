@@ -17,7 +17,7 @@ mod api;
 async fn main() {
     let args: Vec<String> = env::args().collect();
     let mut app = Router::new()
-        .route("/api/game", get(api::get_game))
+        .route("/api/game", get(api::get_game).post(api::post_game))
         .route("/api/board", get(get_board))
         .route("/api/board", post(post_board))
         .route("/api/move", post(post_move))

@@ -52,6 +52,20 @@ Suppose the record is `B1A3 G7G6` and the user goes back to the first move. Sele
 
 `POST /api/board` starts a fresh record with the supplied MFEN or the initial position if omitted. `GET /api/board` returns just the current MFEN as plain text.
 
+### Game files
+
+The browser exports the complete move list from its snapshot. A JSON file contains the starting MFEN, moves in play order and optional search scores from Black's perspective. Index zero represents the starting position. Each subsequent entry corresponds to one move, including standalone transfers. Use `null` for an unsearched position.
+
+```json
+{
+  "startpos": "bngkpgnb/llhhhhll/8/8/8/8/LLHHHHLL/BNGPKGNB b - 0 0",
+  "moves": ["B1A3", "G7G6"],
+  "search_values": [12, null, 7]
+}
+```
+
+To import, send the file contents as `record` alongside the live game's `revision` in `POST /api/game`. The server replays the moves in a separate game, recomputes static evaluations and checks the revision again before replacing the shared game. The returned snapshot opens at the end of the record.
+
 ### Concurrent tabs
 
 The GUI sends the last known `revision` with updates and analysis requests. If it differs from the server's revision, the server returns HTTP 409. The GUI discards analysis results and fetches the latest game state. The server does not push updates to other tabs. API clients can omit `revision`, which skips the conflict check when the request arrives.
