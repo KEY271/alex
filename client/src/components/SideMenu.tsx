@@ -7,6 +7,8 @@ type Props = {
     busy: boolean;
     analyzing: boolean;
     playing: boolean;
+    flipped: boolean;
+    flip: () => void;
     reset: () => void;
     analyze: () => void;
 };
@@ -78,14 +80,14 @@ function Record({ game, seek }: Pick<Props, "game" | "seek">) {
     );
 }
 
-export default function SideMenu({ game, seek, busy, analyzing, playing, reset, analyze }: Props) {
+export default function SideMenu({ game, seek, busy, analyzing, playing, flipped, flip, reset, analyze }: Props) {
     const canSearch = game.legal.some((m) => m !== "D");
     const button =
         "h-12 w-24 border border-black bg-gray-200 p-2 enabled:hover:bg-[lightsalmon] disabled:text-gray-400";
     return (
         <aside className="flex h-full gap-2 px-2 max-[800px]:h-52 max-[800px]:px-0">
-            <fieldset disabled={playing} className="flex flex-col gap-2">
-                <button className={button} disabled={busy} onClick={reset}>
+            <div className="flex flex-col gap-2">
+                <button className={button} disabled={playing || busy} onClick={reset}>
                     リセット
                 </button>
                 <button
@@ -94,9 +96,12 @@ export default function SideMenu({ game, seek, busy, analyzing, playing, reset, 
                             ? "h-12 w-24 border border-red-800 bg-red-700 p-2 text-white hover:bg-red-800"
                             : button
                     }
-                    disabled={busy || (!analyzing && !canSearch)}
+                    disabled={playing || busy || (!analyzing && !canSearch)}
                     onClick={analyze}>
                     {analyzing ? "検討終了" : "検討"}
+                </button>
+                <button className={button} aria-pressed={flipped} onClick={flip}>
+                    盤面反転
                 </button>
                 {game.outcome ? (
                     <span
@@ -108,7 +113,7 @@ export default function SideMenu({ game, seek, busy, analyzing, playing, reset, 
                 ) : (
                     game.check && <span>王手</span>
                 )}
-            </fieldset>
+            </div>
             <fieldset disabled={playing || busy} className="flex min-h-0">
                 <Record game={game} seek={seek} />
             </fieldset>

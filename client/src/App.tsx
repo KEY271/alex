@@ -50,7 +50,9 @@ function App() {
     const [replay, setReplay] = useState<Replay | null>(null);
     const [playing, setPlaying] = useState(false);
     const { black, white } = matchSettings;
-    const flipped = playing && black === "Alex" && white === "人";
+    const [boardFlipped, setBoardFlipped] = useState(false);
+    const [matchFlipped, setMatchFlipped] = useState(false);
+    const flipped = playing ? matchFlipped : boardFlipped;
     const search = useRef<ActiveSearch | null>(null);
     const searching = elapsed !== null;
     const [analyzing, setAnalyzing] = useState(false);
@@ -387,6 +389,9 @@ function App() {
                         setResult(null);
                         if (settings.mode === "match") {
                             setMatchSettings(settings);
+                            setMatchFlipped(
+                                settings.black === settings.white ? boardFlipped : settings.black === "Alex"
+                            );
                             setPlaying(true);
                         } else {
                             setAnalysisSettings(settings);
@@ -409,6 +414,8 @@ function App() {
                         />
                         <SideMenu
                             playing={playing}
+                            flipped={flipped}
+                            flip={() => (playing ? setMatchFlipped : setBoardFlipped)(!flipped)}
                             game={game}
                             seek={seek}
                             busy={busy}
