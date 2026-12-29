@@ -11,7 +11,7 @@ const pieces: Record<string, string> = {
     G: "将",
     N: "騎",
     R: "矢",
-    A: "弓",
+    A: "弓0",
     B: "弓1",
     C: "弓2"
 };
@@ -55,16 +55,17 @@ export default function CandidateArrows({ variations, flipped }: Props) {
         const to = center(second ?? first, flipped);
         const drop = !second;
         const from = drop ? { x: to.x, y: to.y + (to.y < 100 ? 54 : -54) } : center(first, flipped);
-        const kind = drop ? pieces[mfen[2].toUpperCase()] : mfen.includes("S") ? "射" : "";
+        const shot = mfen.includes("S");
+        const kind = drop ? pieces[mfen[2].toUpperCase()] : shot ? "射" : "";
         const prefix = (mfen.endsWith("D") ? "譲" : "") + kind;
         const score = rank === 0 ? "最善" : String(value - variations[0].value);
-        return [{ mfen, target: second ?? first, from, to, drop, text: prefix ? prefix + " " + score : score }];
+        return [{ mfen, target: second ?? first, from, to, drop, shot, text: prefix ? prefix + " " + score : score }];
     });
     // Fan out converging arrowheads inside their shared destination square.
     for (const target of new Set(arrows.map((a) => a.target))) {
         const group = arrows.filter((a) => a.target === target);
         if (group.length < 2) continue;
-        const axis = group.every((a) => a.from.x === group[0].from.x) && !group.some((a) => a.drop) ? "y" : "x";
+        const axis = group.every((a) => a.from.y === a.to.y) ? "y" : "x";
         const spread = Math.min(30, 54 / (group.length - 1));
         group.sort((a, b) => a.from[axis] - b.from[axis]);
         group.forEach(({ to }, i) => {
@@ -76,27 +77,36 @@ export default function CandidateArrows({ variations, flipped }: Props) {
     for (const { from, to, drop, text } of arrows) {
         labels.push(placeLabel(from, to, drop, text, labels, tips));
     }
+    // Paint shots last without changing the ranking or label placement.
+    const layers = [...arrows].sort((a, b) => Number(a.shot) - Number(b.shot));
     return (
         <svg
             viewBox="0 0 800 800"
             aria-hidden="true"
             className="pointer-events-none absolute inset-0 h-full w-full select-none"
             fill="#e01019">
-            {arrows.map(({ mfen, from, to }) => {
+            {layers.map(({ mfen, from, to, shot }) => {
                 const dx = to.x - from.x;
                 const dy = to.y - from.y;
                 const length = Math.hypot(dx, dy);
                 const angle = (Math.atan2(dy, dx) * 180) / Math.PI;
                 return (
-                    <path
+                    <g
                         key={mfen}
                         data-move={mfen}
                         transform={`translate(${to.x} ${to.y}) rotate(${angle})`}
-                        d={`M 0 0 L -27 -16 V -6 H ${-length} V 6 H -27 V 16 Z`}
                         stroke="white"
                         strokeWidth="1.5"
-                        strokeLinejoin="round"
-                    />
+                        strokeLinejoin="round">
+                        {shot ? (
+                            <>
+                                <line x1="-25" x2={-length} stroke="#1456cb" strokeWidth="12" strokeDasharray="18 12" />
+                                <path d="M 0 0 L -27 -16 V 16 Z" fill="#1456cb" />
+                            </>
+                        ) : (
+                            <path d={`M 0 0 L -27 -16 V -6 H ${-length} V 6 H -27 V 16 Z`} />
+                        )}
+                    </g>
                 );
             })}
             {labels.map(({ x, y, width, text }, i) => (

@@ -12,7 +12,7 @@ import { received, searched } from "./utils/slices/position";
 import { useSelector } from "./utils/store";
 
 type ActiveSearch = { controller: AbortController; id?: number; stopping?: boolean };
-type Result = Analysis & { at: number; side: string };
+type Result = Analysis & { at: number; side: string; final: boolean };
 
 function exportRecord({ startpos, moves, evaluations }: Game) {
     const search_values = evaluations.map((score) => score.search_value);
@@ -218,7 +218,7 @@ function App() {
                     controller.signal,
                     (info, id) => {
                         active.id = id;
-                        setResult({ ...info, at: game.current, side: turn });
+                        setResult({ ...info, at: game.current, side: turn, final: false });
                     }
                 );
             } catch (error) {
@@ -237,7 +237,7 @@ function App() {
                 setError(message);
                 return;
             }
-            const analysis = { ...data, at: game.current, side: turn };
+            const analysis = { ...data, at: game.current, side: turn, final: true };
             dispatch(searched(side === Side.Black ? data.value : -data.value));
             setResult(analysis);
             if (settings.mode === "match") await commitMove(data.mfen, analysis);
@@ -301,6 +301,7 @@ function App() {
         });
 
     const analysisStatus = searching ? "検討中" : "検討モード（探索停止中）";
+    const showArrows = !playing && !busy && (result?.final || (elapsed ?? 0) >= 0.2);
     const outcome =
         game.repetition ?? (!game.legal.length ? (game.check ? "詰み" : "合法手なし") + "・" + turn + "の負け" : "");
     return (
@@ -393,7 +394,7 @@ function App() {
                             key={game.revision + "-" + playing}
                             game={game}
                             position={position}
-                            variations={!playing && result?.at === game.current ? result.variations : undefined}
+                            variations={showArrows && result?.at === game.current ? result.variations : undefined}
                             play={(move) => run(() => commitMove(move, null))}
                             flipped={playing && black === "Alex" && white === "人"}
                         />
