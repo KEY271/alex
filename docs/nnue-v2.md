@@ -150,3 +150,69 @@ the sample. Both models lost all 32 games on the same openings. Additional
 rows from the existing games did not rescue this configuration. The batch
 size and sampling changed together, so the experiment cannot isolate the
 effect of dataset size.
+
+## Stage 6 experiment
+
+Raw Stage 5 plays 100,000 games at 5,000 nodes per move. Each profile has
+16,000 training and 4,000 validation games. Seeds divisible by five go to
+validation. The profile is the integer quotient of the seed by five, modulo
+five. The opening policy weights legal moves and never forces a particular
+move.
+
+| Profile | Opening plies | Sampling preference |
+|---|---:|---|
+| 0 | 4 | Uniform |
+| 1 | 12 | Uniform |
+| 2 | 20 | Advancing or moving the crown |
+| 3 | 8 | Transferring the crown |
+| 4 | 16 | Shooting, retrieving or supplying arrows |
+
+All profiles sample search candidates after the opening. Profiles 1–4
+also sample on an additional 5% of eligible plies before ply 160.
+The trainer replays each game, excludes the opening, checks legality,
+deduplicates positions within the game and filters for quiet positions.
+It reserves up to 32 slots for positions with either crown on relative
+rank three or higher, then fills up to 128 slots at random from the
+remaining candidates. Stage 5 searches these at 20,000 nodes. The coverage
+report uses ranks **five** through eight for comparison with Stage 5.
+
+The trainer assigns the next game or opening pair to the first free worker.
+New `diverse` records store the score and depth of each completed single-PV
+search. The labeler can reuse these when the requested budget matches the
+game budget. The 20,000-node experiment always searches again because
+the games use 5,000 nodes.
+
+### Running the experiment
+
+Use a fresh working directory with the repository in `src/`. Build the
+trainer there and set `PYTHON` to a Python interpreter with NumPy and
+PyTorch. For direct comparisons, put the six original screen models in
+`controls/` as `<architecture>-full.nnue`, including `threats-scaled-full.nnue`.
+
+~~~sh
+(cd src && RUSTFLAGS="-C target-cpu=native" cargo build --release --locked -p alex-trainer)
+"$PYTHON" -B -m unittest discover -s src/training/stage6
+bash src/training/stage6/generate.sh > generate.log 2>&1
+bash src/training/stage6/finish.sh > finish.log 2>&1
+~~~
+
+Generation and labeling save 1,000 games per shard. Rerunning these commands
+in the same directory reuses completed shards, models with metrics and
+completed matches. Keep the inputs, builds and settings fixed when resuming.
+The first training pass also caches decoded arrays in `rows/*.npz` for
+subsequent passes. These are disposable and cost 184 bytes per position.
+
+Each model trains for one pass over shuffled shards with seed 49 and batches
+of up to 8,192 positions. The loss averages the game result and the search
+probability, using the latter alone for unfinished games. The run checks
+Rust predictions against PyTorch at 25%, 50% and 100% of the shards.
+The final checkpoint metrics include the raw teacher's static outcome CE
+on the same validation positions with known outcomes.
+
+All 21 checkpoints play raw Stage 5 on 32 shared openings with colors
+reversed. The highest score wins, with lexical ordering to break ties.
+Only this winner plays the independent 250-opening match. Each architecture's
+screen winner also plays its available small-data control on 64 other
+openings. All matches use 5,000 nodes per move. The paired test flips the
+sign of each opening's centered score independently. Screen results are
+exploratory. Data volume, sampling, teacher and optimization changed together.
