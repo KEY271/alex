@@ -1,6 +1,6 @@
 use crate::notation::{self, Notation};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, Weak,
@@ -11,11 +11,11 @@ use alex::{
     eval::HYBRID,
     position::{Position, Repetition, INITIAL},
     search::{search_with_progress, SearchInfo},
-    types::{move_to_mfen, Move, Side, Value},
+    types::{move_to_mfen, Move, Side, Value, MOVE_DEMISE},
 };
 use axum::{
     body::Body,
-    extract::{rejection::JsonRejection, State},
+    extract::{rejection::JsonRejection, Query, State},
     http::StatusCode,
     response::IntoResponse,
     Json,
@@ -34,6 +34,28 @@ struct RecordedMove {
     mv: Move,
     mfen: String,
     notation: Notation,
+    evaluation: Evaluation,
+}
+
+// A line owns only the moves after it diverges from its parent.
+#[derive(Default)]
+struct Line {
+    parent: usize,
+    from: usize,
+    moves: Vec<RecordedMove>,
+}
+
+#[derive(Serialize)]
+struct Fork {
+    selected: usize,
+    choices: Vec<(usize, String)>,
+}
+
+#[derive(Serialize)]
+struct Deletion {
+    ply: usize,
+    side: &'static str,
+    count: usize,
 }
 
 pub struct Game {
@@ -41,13 +63,15 @@ pub struct Game {
     searches: HashMap<u64, Arc<()>>,
     position: Position,
     startpos: String,
-    moves: Vec<RecordedMove>,
-    evaluations: Vec<Evaluation>,
+    initial: Evaluation,
+    lines: Vec<Line>,
+    // Owner of each move on the selected line, including its shared prefix.
+    path: Vec<usize>,
     current: usize,
     revision: u64,
 }
 
-// Index zero is the starting position. All scores favor Black when positive.
+// All scores favor Black when positive.
 #[derive(Clone, Serialize, Debug, PartialEq)]
 struct Evaluation {
     static_value: Value,
@@ -101,10 +125,11 @@ impl Game {
     fn new(startpos: String, position: Position, revision: u64) -> Self {
         Self {
             searches: HashMap::new(),
-            evaluations: vec![Evaluation::new(&position)],
+            initial: Evaluation::new(&position),
             position,
             startpos,
-            moves: vec![],
+            lines: vec![Line::default()],
+            path: vec![],
             current: 0,
             revision,
         }
@@ -117,6 +142,9 @@ pub struct Snapshot {
     startpos: String,
     moves: Vec<String>,
     notation: Vec<Notation>,
+    line: usize,
+    forks: BTreeMap<usize, Fork>,
+    deletions: Vec<Deletion>,
     outcome: Option<&'static str>,
     evaluations: Vec<Evaluation>,
     current: usize,
@@ -145,14 +173,156 @@ impl Game {
         p.playable_moves()
     }
 
+    fn selected(&self) -> usize {
+        self.path.last().copied().unwrap_or(0)
+    }
+
+    fn recorded(&self, index: usize) -> &RecordedMove {
+        let line = &self.lines[self.path[index]];
+        &line.moves[index - line.from]
+    }
+
+    fn current_evaluation(&mut self) -> &mut Evaluation {
+        if self.current == 0 {
+            return &mut self.initial;
+        }
+        let index = self.current - 1;
+        let line = &mut self.lines[self.path[index]];
+        &mut line.moves[index - line.from].evaluation
+    }
+
+    fn owner(&self, ply: usize) -> usize {
+        self.path[..ply].last().copied().unwrap_or(0)
+    }
+
+    fn forks(&self) -> BTreeMap<usize, Fork> {
+        let mut forks = BTreeMap::new();
+        for (id, branch) in self.lines.iter().enumerate().skip(1) {
+            let from = branch.from;
+            if from >= self.path.len() || self.owner(from) != branch.parent {
+                continue;
+            }
+            let fork = forks.entry(from + 1).or_insert_with(|| {
+                let parent = &self.lines[branch.parent];
+                let original = &parent.moves[from - parent.from];
+                Fork {
+                    selected: self.path[from],
+                    choices: vec![(branch.parent, original.notation.text.clone())],
+                }
+            });
+            fork.choices
+                .push((id, branch.moves[0].notation.text.clone()));
+        }
+        forks
+    }
+
+    // Only branches that share the deleted move disappear. Alternatives to
+    // that move itself have the same prefix length as keep and survive.
+    fn descendants(&self, keep: usize) -> (Vec<bool>, usize) {
+        let owner = self.path[keep];
+        let line = &self.lines[owner];
+        let mut count = line.moves.len() - (keep - line.from);
+        let mut removed = vec![false; self.lines.len()];
+        for (id, branch) in self.lines.iter().enumerate().skip(owner + 1) {
+            if removed[branch.parent] || (branch.parent == owner && branch.from > keep) {
+                removed[id] = true;
+                count += branch.moves.len();
+            }
+        }
+        (removed, count)
+    }
+
+    // Offer the latest move by each player, most recent first.
+    fn deletions(&self) -> Vec<Deletion> {
+        let mut options = Vec::new();
+        let mut side = self.position.side;
+        for keep in (0..self.current).rev() {
+            if self.recorded(keep).mv != MOVE_DEMISE {
+                side = !side;
+            }
+            let name = if side == Side::Black { "b" } else { "w" };
+            if options.iter().any(|d: &Deletion| d.side == name) {
+                continue;
+            }
+            options.push(Deletion {
+                ply: keep + 1,
+                side: name,
+                count: self.descendants(keep).1,
+            });
+            if options.len() == 2 {
+                break;
+            }
+        }
+        options
+    }
+
+    fn delete(&mut self, ply: usize, expected: usize) -> Reply {
+        if ply == 0 || ply > self.current {
+            return Err((StatusCode::BAD_REQUEST, "削除する手がありません。"));
+        }
+        let keep = ply - 1;
+        let (mut removed, count) = self.descendants(keep);
+        if count != expected {
+            return Err((
+                StatusCode::CONFLICT,
+                "削除する手数が変わりました。棋譜を確認してください。",
+            ));
+        }
+        self.rewind(keep);
+        let owner = self.path[keep];
+        self.path.truncate(keep);
+        let line = &mut self.lines[owner];
+        line.moves.truncate(keep - line.from);
+        let remaining = self.owner(keep);
+
+        // Compact line IDs in creation order. When the original continuation
+        // disappears, splice its oldest surviving alternative into its place.
+        let mut ids = vec![0; self.lines.len()];
+        if owner != remaining {
+            removed[owner] = true;
+        } else if let Some(next) = self
+            .lines
+            .iter()
+            .enumerate()
+            .skip(owner + 1)
+            .find_map(|(id, line)| (line.parent == owner && line.from == keep).then_some(id))
+        {
+            let moves = std::mem::take(&mut self.lines[next].moves);
+            self.lines[owner].moves.extend(moves);
+            removed[next] = true;
+            ids[next] = owner;
+        }
+        let mut retained = Vec::new();
+        for (id, mut line) in self.lines.drain(..).enumerate() {
+            if !removed[id] {
+                ids[id] = retained.len();
+                line.parent = ids[line.parent];
+                retained.push(line);
+            }
+        }
+        self.lines = retained;
+        // All owners of the retained prefix precede the removed lines.
+        let line = &self.lines[remaining];
+        self.path.resize(line.from + line.moves.len(), remaining);
+        self.searches.clear();
+        self.revision += 1;
+        Ok(self.snapshot())
+    }
+
     fn snapshot(&self) -> Json<Snapshot> {
         let legal = self.legal();
+        let moves = (0..self.path.len()).map(|i| self.recorded(i));
         Json(Snapshot {
             mfen: self.position.to_string(),
             startpos: self.startpos.clone(),
-            evaluations: self.evaluations.clone(),
-            moves: self.moves.iter().map(|m| m.mfen.clone()).collect(),
-            notation: self.moves.iter().map(|m| m.notation.clone()).collect(),
+            line: self.selected(),
+            forks: self.forks(),
+            deletions: self.deletions(),
+            evaluations: std::iter::once(self.initial.clone())
+                .chain(moves.clone().map(|m| m.evaluation.clone()))
+                .collect(),
+            moves: moves.clone().map(|m| m.mfen.clone()).collect(),
+            notation: moves.map(|m| m.notation.clone()).collect(),
             outcome: notation::outcome(&self.position, legal.is_empty()),
             current: self.current,
             revision: self.revision,
@@ -183,34 +353,94 @@ impl Game {
             .copied()
             .find(|&mv| move_to_mfen(mv, self.position.side) == name)
             .ok_or((StatusCode::BAD_REQUEST, "この局面では指せない手です。"))?;
-        self.moves.truncate(self.current);
+        let mut line = self.selected();
+        if self.current < self.path.len() {
+            if self.recorded(self.current).mv == mv {
+                return self.navigate(line, self.current + 1);
+            }
+            let parent = self.owner(self.current);
+            if let Some(existing) = self.lines.iter().enumerate().find_map(|(id, candidate)| {
+                let continuation = if id == parent {
+                    candidate.moves.get(self.current - candidate.from)
+                } else if candidate.parent == parent && candidate.from == self.current && id != 0 {
+                    candidate.moves.first()
+                } else {
+                    None
+                };
+                continuation.filter(|m| m.mv == mv).map(|_| id)
+            }) {
+                return self.navigate(existing, self.current + 1);
+            }
+            line = self.lines.len();
+            self.lines.push(Line {
+                parent,
+                from: self.current,
+                moves: vec![],
+            });
+            self.path.truncate(self.current);
+        }
         let notation = notation::play(&mut self.position, mv, &legal);
-        self.moves.push(RecordedMove {
+        self.lines[line].moves.push(RecordedMove {
             mv,
             mfen: name.into(),
             notation,
+            evaluation: Evaluation::new(&self.position),
         });
+        self.path.push(line);
         self.current += 1;
-        self.evaluations.truncate(self.current);
-        self.evaluations.push(Evaluation::new(&self.position));
         Ok(())
     }
 
-    fn seek(&mut self, target: usize) -> Reply {
-        if target > self.moves.len() {
+    fn navigate(&mut self, line: usize, target: usize) -> Result<(), Error> {
+        let selected = self
+            .lines
+            .get(line)
+            .ok_or((StatusCode::BAD_REQUEST, "指定された分岐はありません。"))?;
+        let len = selected.from + selected.moves.len();
+        if target > len {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "指定された手数は棋譜にありません。",
             ));
         }
+        if line != self.selected() {
+            let mut path = vec![line; len];
+            let mut child = selected;
+            while child.from > 0 {
+                let parent = &self.lines[child.parent];
+                path[parent.from..child.from].fill(child.parent);
+                child = parent;
+            }
+            let shared = self
+                .path
+                .iter()
+                .zip(&path)
+                .take_while(|(a, b)| a == b)
+                .count();
+            self.rewind(shared);
+            self.path = path;
+        }
+        self.rewind(target);
         while self.current < target {
-            self.position.do_move(self.moves[self.current].mv, None);
+            self.position.do_move(self.recorded(self.current).mv, None);
             self.current += 1;
         }
+        Ok(())
+    }
+
+    fn rewind(&mut self, target: usize) {
         while self.current > target {
             self.current -= 1;
-            self.position.undo_move(self.moves[self.current].mv);
+            self.position.undo_move(self.recorded(self.current).mv);
         }
+    }
+
+    fn seek(&mut self, target: usize) -> Reply {
+        self.select(self.selected(), target)
+    }
+
+    fn select(&mut self, line: usize, target: usize) -> Reply {
+        self.navigate(line, target)?;
         self.searches.clear();
         self.revision += 1;
         Ok(self.snapshot())
@@ -227,46 +457,134 @@ pub struct Import {
     record: Record,
 }
 
-#[derive(Deserialize)]
-struct Record {
+#[derive(Deserialize, Serialize)]
+pub struct Record {
     startpos: String,
+    #[serde(flatten)]
+    main: SavedLine,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    branches: Vec<SavedBranch>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SavedBranch {
+    parent: usize,
+    from: usize,
+    #[serde(flatten)]
+    line: SavedLine,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SavedLine {
     moves: Vec<String>,
     search_values: Option<Vec<Option<Value>>>,
     analysis_values: Option<Vec<Option<Value>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     comments: Option<Vec<Option<String>>>,
 }
 
-impl Record {
-    fn replay(self) -> Result<Game, Error> {
-        let mut game = Game::from_start(self.startpos, 0)?;
-        for name in self.moves {
-            game.append(&name)?;
+impl SavedLine {
+    fn save(line: &Line, initial: Option<&Evaluation>) -> Self {
+        let scores = initial
+            .into_iter()
+            .chain(line.moves.iter().map(|m| &m.evaluation));
+        Self {
+            moves: line.moves.iter().map(|m| m.mfen.clone()).collect(),
+            search_values: Some(scores.clone().map(|e| e.search_value).collect()),
+            analysis_values: Some(scores.clone().map(|e| e.analysis_value).collect()),
+            comments: scores
+                .clone()
+                .any(|e| e.comment.is_some())
+                .then(|| scores.map(|e| e.comment.clone()).collect()),
         }
-        for (kind, scores) in [
-            (ScoreKind::Match, self.search_values),
-            (ScoreKind::Analysis, self.analysis_values),
-        ] {
-            let Some(scores) = scores else { continue };
-            if scores.len() != game.evaluations.len() {
+    }
+
+    fn replay(self, game: &mut Game, id: usize) -> Result<(), Error> {
+        let len = self.moves.len() + usize::from(id == 0);
+        for scores in [&self.search_values, &self.analysis_values]
+            .into_iter()
+            .flatten()
+        {
+            if scores.len() != len {
                 return Err((StatusCode::BAD_REQUEST, "評価値の数が棋譜と一致しません。"));
             }
-            for (evaluation, saved) in game.evaluations.iter_mut().zip(scores) {
-                evaluation.set(kind, saved);
-            }
         }
-        if let Some(comments) = self.comments {
-            if comments.len() != game.evaluations.len() {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "コメントの数が棋譜と一致しません。",
-                ));
-            }
-            for (evaluation, comment) in game.evaluations.iter_mut().zip(comments) {
-                evaluation.comment = comment;
-            }
+        if self.comments.as_ref().is_some_and(|c| c.len() != len) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "コメントの数が棋譜と一致しません。",
+            ));
         }
+        let restore = |evaluation: &mut Evaluation, i: usize| {
+            evaluation.search_value = self.search_values.as_ref().and_then(|v| v[i]);
+            evaluation.analysis_value = self.analysis_values.as_ref().and_then(|v| v[i]);
+            evaluation.comment = self.comments.as_ref().and_then(|v| v[i].clone());
+        };
+        if id == 0 {
+            restore(&mut game.initial, 0);
+        }
+        for (i, name) in self.moves.into_iter().enumerate() {
+            game.append(&name)?;
+            if game.selected() != id {
+                return Err((StatusCode::BAD_REQUEST, "分岐の指し手が重複しています。"));
+            }
+            restore(game.current_evaluation(), i + usize::from(id == 0));
+        }
+        Ok(())
+    }
+}
+
+impl Record {
+    fn save(game: &Game) -> Self {
+        Self {
+            startpos: game.startpos.clone(),
+            main: SavedLine::save(&game.lines[0], Some(&game.initial)),
+            branches: game
+                .lines
+                .iter()
+                .skip(1)
+                .map(|line| SavedBranch {
+                    parent: line.parent,
+                    from: line.from,
+                    line: SavedLine::save(line, None),
+                })
+                .collect(),
+        }
+    }
+
+    fn replay(self) -> Result<Game, Error> {
+        let mut game = Game::from_start(self.startpos, 0)?;
+        self.main.replay(&mut game, 0)?;
+        for branch in self.branches {
+            let id = game.lines.len();
+            let invalid = (StatusCode::BAD_REQUEST, "棋譜の分岐位置が不正です。");
+            let parent = game.lines.get(branch.parent).ok_or(invalid)?;
+            if branch.line.moves.is_empty()
+                || (branch.parent != 0 && branch.from <= parent.from)
+                || branch.from >= parent.from + parent.moves.len()
+            {
+                return Err(invalid);
+            }
+            game.navigate(branch.parent, branch.from)?;
+            branch.line.replay(&mut game, id)?;
+        }
+        game.navigate(0, game.lines[0].moves.len())?;
         Ok(game)
     }
+}
+
+#[derive(Deserialize)]
+pub struct Export {
+    revision: u64,
+}
+
+pub async fn get_record(
+    State(state): State<Shared>,
+    Query(query): Query<Export>,
+) -> Result<Json<Record>, Error> {
+    let game = state.lock().unwrap();
+    game.check_revision(Some(query.revision))?;
+    Ok(Json(Record::save(&game)))
 }
 
 pub async fn post_game(
@@ -329,7 +647,21 @@ pub async fn post_move(State(state): State<Shared>, Json(m): Json<Play>) -> Repl
 }
 
 #[derive(Deserialize)]
+pub struct Delete {
+    revision: u64,
+    ply: usize,
+    count: usize,
+}
+
+pub async fn post_delete(State(state): State<Shared>, Json(d): Json<Delete>) -> Reply {
+    let mut game = state.lock().unwrap();
+    game.check_revision(Some(d.revision))?;
+    game.delete(d.ply, d.count)
+}
+
+#[derive(Deserialize)]
 pub struct Current {
+    line: Option<usize>,
     current: usize,
     revision: Option<u64>,
 }
@@ -337,7 +669,10 @@ pub struct Current {
 pub async fn post_current(State(state): State<Shared>, Json(c): Json<Current>) -> Reply {
     let mut game = state.lock().unwrap();
     game.check_revision(c.revision)?;
-    game.seek(c.current)
+    match c.line {
+        Some(line) => game.select(line, c.current),
+        None => game.seek(c.current),
+    }
 }
 
 #[derive(Deserialize)]
@@ -518,8 +853,7 @@ impl Analysis {
         game.check_revision(Some(self.revision))?;
         if let (Some(kind), Some(result)) = (self.record_search, &info) {
             if !disconnected() {
-                let current = game.current;
-                let evaluation = &mut game.evaluations[current];
+                let evaluation = game.current_evaluation();
                 let score = black_score(root.side, result.value);
                 evaluation.set(kind, Some(score));
                 if let ScoreKind::Review = kind {
@@ -619,7 +953,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn notation_follows_the_record_and_replaced_branches() {
+    fn notation_follows_the_selected_line() {
         let mut game = Game::default();
         for name in ["A2A3", "B7B6", "A1A2", "B8C6", "A2F7S", "F8F7", "D4H"] {
             game.append(name).unwrap();
@@ -696,7 +1030,7 @@ mod tests {
     }
 
     #[test]
-    fn seek_and_replace_continuation() {
+    fn seek_and_revisit_continuations() {
         let mut game = Game::default();
         let first = game.play("B1A3").unwrap();
         let second = game.play("G7G6").unwrap();
@@ -706,7 +1040,169 @@ mod tests {
         assert_eq!(restored.mfen, first.mfen);
         assert_eq!(restored.moves, second.moves);
         assert_eq!(game.play("A7A6").unwrap().moves, ["B1A3", "A7A6"]);
+        game.current_evaluation().analysis_value = Some(123);
+        let branch = game.play("B2B3").unwrap();
+        assert_eq!(branch.line, 1);
+        assert_eq!(
+            branch.forks[&2].choices,
+            [(0, "△歩g6".into()), (1, "△歩a6".into())]
+        );
+        let _ = game.seek(1).unwrap();
+        assert_eq!(game.play("G7G6").unwrap().mfen, second.mfen);
+        let _ = game.seek(1).unwrap();
+        let revisited = game.play("A7A6").unwrap();
+        assert_eq!(revisited.line, 1);
+        assert_eq!(revisited.moves, branch.moves);
+        assert_eq!(revisited.evaluations, branch.evaluations);
+        assert_eq!(game.play("B2B3").unwrap().mfen, branch.mfen);
         assert_eq!(game.seek(0).unwrap().mfen, INITIAL);
+    }
+
+    #[test]
+    fn nested_and_sibling_lines_survive_export() {
+        let mut game = Game::default();
+        game.append("B1A3").unwrap();
+        let main = game.play("G7G6").unwrap();
+        game.navigate(0, 0).unwrap();
+        game.append("D").unwrap();
+        game.append("A2A3").unwrap();
+        game.current_evaluation().comment = Some("共有".into());
+        let sibling = game.play("A7A6").unwrap();
+        game.navigate(1, 2).unwrap();
+        game.append("G7G6").unwrap();
+        game.current_evaluation().search_value = Some(-45);
+        let nested = game.play("B2B3").unwrap();
+        assert_eq!(nested.forks[&1].selected, 1);
+        assert_eq!(nested.forks[&3].selected, 2);
+        game.navigate(2, 0).unwrap();
+        game.append("A2A3").unwrap();
+        let saved = serde_json::to_value(Record::save(&game)).unwrap();
+        let mut restored = serde_json::from_value::<Record>(saved.clone())
+            .unwrap()
+            .replay()
+            .unwrap();
+        assert_eq!(restored.snapshot().mfen, main.mfen);
+        assert_eq!(restored.snapshot().forks[&1].choices.len(), 3);
+        assert_eq!(restored.snapshot().forks.len(), 1);
+        for expected in [&nested, &sibling, &main] {
+            let actual = restored.select(expected.line, expected.current).unwrap();
+            assert_eq!(actual.mfen, expected.mfen);
+            assert_eq!(actual.moves, expected.moves);
+            assert_eq!(actual.evaluations, expected.evaluations);
+        }
+        assert!(restored.select(99, 0).is_err());
+        assert!(restored.select(1, 4).is_err());
+        assert_eq!(restored.snapshot().line, 0);
+        for (key, value) in [
+            ("parent", serde_json::json!(2)),
+            ("from", serde_json::json!(3)),
+            ("moves", serde_json::json!(["A7A6", "B2B3"])),
+            ("moves", serde_json::json!(["G7G6", "A1A1"])),
+            ("analysis_values", serde_json::json!([])),
+        ] {
+            let mut invalid = saved.clone();
+            invalid["branches"][1][key] = value;
+            assert!(serde_json::from_value::<Record>(invalid)
+                .unwrap()
+                .replay()
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn delete_counts_hidden_descendants_and_preserves_siblings() {
+        let mut game = Game::default();
+        game.append("B1A3").unwrap();
+        let first = game.snapshot();
+        game.append("G7G6").unwrap();
+        game.append("B2B3").unwrap();
+        game.navigate(0, 1).unwrap();
+        game.append("A7A6").unwrap();
+        game.current_evaluation().comment = Some("残す".into());
+        game.append("G2G3").unwrap();
+        game.navigate(1, 2).unwrap();
+        game.append("B2B3").unwrap();
+        let alternative = game.snapshot();
+        game.navigate(0, 2).unwrap();
+        game.append("G2G3").unwrap();
+        game.append("B7B6").unwrap();
+        game.navigate(3, 3).unwrap();
+        game.append("A7A6").unwrap();
+
+        let before = game.seek(2).unwrap();
+        assert_eq!(before.deletions[0].count, 5);
+        assert_eq!(before.deletions[1].count, 9);
+        assert!(game.delete(2, 4).is_err());
+        assert!(game.delete(3, 1).is_err());
+        assert!(game.delete(0, 1).is_err());
+        assert_eq!(game.snapshot().revision, before.revision);
+        let after = game.delete(2, 5).unwrap();
+        assert_eq!(after.revision, before.revision + 1);
+        assert_eq!(after.current, 1);
+        assert_eq!(after.mfen, first.mfen);
+        assert_eq!(after.moves, ["B1A3", "A7A6", "G2G3"]);
+        assert_eq!(after.line, 0);
+        assert_eq!(after.forks.len(), 1);
+        assert_eq!(after.forks[&3].choices.len(), 2);
+        let mut restored = Record::save(&game).replay().unwrap();
+        let nested = restored.select(1, 3).unwrap();
+        assert_eq!(nested.mfen, alternative.mfen);
+        assert_eq!(nested.evaluations, alternative.evaluations);
+        let main = restored.delete(3, 1).unwrap();
+        assert_eq!(main.moves, after.moves);
+        assert_eq!(main.current, 2);
+        assert!(main.forks.is_empty());
+    }
+
+    #[test]
+    fn deleting_a_branch_keeps_the_parent_and_renumbers_later_lines() {
+        let mut game = Game::default();
+        game.append("B1A3").unwrap();
+        game.append("G7G6").unwrap();
+        let main = game.snapshot();
+        game.navigate(0, 0).unwrap();
+        game.append("A2A3").unwrap();
+        game.append("A7A6").unwrap();
+        game.navigate(1, 1).unwrap();
+        game.append("G7G6").unwrap();
+        game.navigate(2, 0).unwrap();
+        game.append("D").unwrap();
+        let _ = game.select(2, 1).unwrap();
+        let after = game.delete(1, 3).unwrap();
+        assert_eq!(after.mfen, INITIAL);
+        assert_eq!(after.moves, main.moves);
+        assert_eq!(after.forks[&1].choices[1].0, 1);
+        let _ = game.seek(1).unwrap();
+        let promoted = game.delete(1, 2).unwrap();
+        assert_eq!(promoted.moves, ["D"]);
+        assert!(promoted.forks.is_empty());
+        let _ = game.seek(1).unwrap();
+        let empty = game.delete(1, 1).unwrap();
+        assert_eq!(empty.mfen, INITIAL);
+        assert!(empty.deletions.is_empty());
+        assert!(empty.moves.is_empty());
+    }
+
+    #[test]
+    fn takeback_finds_the_last_human_turn_across_demises() {
+        let mut game = Game::default();
+        game.append("B1A3").unwrap();
+        assert_eq!(game.deletions().len(), 1);
+        assert_eq!(game.deletions()[0].side, "b");
+        game.append("D").unwrap();
+        game.append("G7G6").unwrap();
+        let options = game.deletions();
+        assert_eq!(
+            (options[0].side, options[0].ply, options[0].count),
+            ("w", 3, 1)
+        );
+        assert_eq!(
+            (options[1].side, options[1].ply, options[1].count),
+            ("b", 1, 3)
+        );
+        let start = game.delete(1, 3).unwrap();
+        assert_eq!(start.mfen, INITIAL);
+        assert!(start.moves.is_empty());
     }
 
     #[test]
@@ -801,7 +1297,10 @@ mod tests {
             )
         };
         let _ = analyze(Some(INITIAL.into())).await.unwrap();
-        assert_eq!(state.lock().unwrap().evaluations, first.evaluations);
+        assert_eq!(
+            state.lock().unwrap().snapshot().evaluations,
+            first.evaluations
+        );
         let result = analyze(None).await.unwrap();
         let mut game = state.lock().unwrap();
         assert!(result.depth > 0);
@@ -826,8 +1325,8 @@ mod tests {
         {
             let mut game = state.lock().unwrap();
             let _ = game.play("B1A3").unwrap();
-            game.evaluations[1].search_value = Some(42);
-            game.evaluations[1].analysis_value = Some(9999);
+            game.current_evaluation().search_value = Some(42);
+            game.current_evaluation().analysis_value = Some(9999);
         }
         let go = serde_json::from_str(r#"{"time":0.3,"score_kind":"analysis"}"#).unwrap();
         let result = post_bestmove(State(state.clone()), Json(go)).await.unwrap();
@@ -870,7 +1369,9 @@ mod tests {
         for kind in [ScoreKind::Analysis, ScoreKind::Match] {
             assert!(search(kind).await.unwrap().comment.is_none());
             assert_eq!(
-                state.lock().unwrap().evaluations[1].comment.as_ref(),
+                state.lock().unwrap().snapshot().evaluations[1]
+                    .comment
+                    .as_ref(),
                 Some(&expected)
             );
         }
@@ -903,7 +1404,9 @@ mod tests {
         let first: serde_json::Value =
             serde_json::from_slice(&stream.next().await.unwrap().unwrap()).unwrap();
         assert_eq!(first["type"], "info");
-        assert!(state.lock().unwrap().evaluations[0].search_value.is_none());
+        assert!(state.lock().unwrap().snapshot().evaluations[0]
+            .search_value
+            .is_none());
         assert!(post_stop(State(state.clone()), Json(Stop { id })).await.0);
         let mut last = first;
         while let Some(chunk) = stream.next().await {
@@ -911,7 +1414,9 @@ mod tests {
         }
         assert_eq!(last["type"], "bestmove");
         assert_eq!(last["data"]["variations"].as_array().unwrap().len(), 2);
-        assert!(state.lock().unwrap().evaluations[0].search_value.is_some());
+        assert!(state.lock().unwrap().snapshot().evaluations[0]
+            .search_value
+            .is_some());
         assert!(other.token.upgrade().is_some());
         let _ = state.lock().unwrap().play("B1A3").unwrap();
         assert!(other.token.upgrade().is_none());
@@ -976,7 +1481,7 @@ mod tests {
         let game = state.lock().unwrap();
         assert_eq!(game.current, 0);
         assert_eq!(
-            game.evaluations[0].search_value.unwrap(),
+            game.initial.search_value.unwrap(),
             best["value"].as_i64().unwrap() as Value
         );
     }
@@ -999,7 +1504,10 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         drop(rx);
         assert_eq!(job.run(Some(&tx)).unwrap().depth, 0);
-        assert_eq!(state.lock().unwrap().evaluations[0].search_value, None);
+        assert_eq!(
+            state.lock().unwrap().snapshot().evaluations[0].search_value,
+            None
+        );
     }
 
     #[tokio::test]
@@ -1016,7 +1524,7 @@ mod tests {
         let mut game = state.lock().unwrap();
         assert_eq!(game.position.to_string(), INITIAL);
         assert_eq!(game.revision, 0);
-        assert!(game.moves.is_empty());
+        assert!(game.path.is_empty());
         assert!(result.depth > 0);
         assert_eq!(result.variations.len(), 1);
         assert!(result.seldepth >= result.depth);
@@ -1063,7 +1571,7 @@ mod tests {
         .await
         .unwrap();
         assert!(reset.moves.is_empty());
-        assert_eq!(reset.evaluations, Game::default().evaluations);
+        assert_eq!(reset.evaluations, Game::default().snapshot().evaluations);
         assert_eq!(reset.current, 0);
         assert_eq!(reset.mfen, INITIAL);
         assert_eq!(get_game(State(state)).await.revision, reset.revision);
@@ -1076,14 +1584,17 @@ mod tests {
         let end = source.play("B1A3").unwrap();
         let record = Record {
             startpos: end.startpos.clone(),
-            moves: end.moves.clone(),
-            search_values: Some(vec![None, Some(123), None]),
-            analysis_values: Some(vec![Some(45), Some(-7), None]),
-            comments: Some(vec![
-                None,
-                Some("評価値 +12（先手視点） 読み筋 ▲騎a3".into()),
-                None,
-            ]),
+            branches: vec![],
+            main: SavedLine {
+                moves: end.moves.clone(),
+                search_values: Some(vec![None, Some(123), None]),
+                analysis_values: Some(vec![Some(45), Some(-7), None]),
+                comments: Some(vec![
+                    None,
+                    Some("評価値 +12（先手視点） 読み筋 ▲騎a3".into()),
+                    None,
+                ]),
+            },
         };
         let state = Arc::new(Mutex::new(Game::default()));
         let restored = post_game(
@@ -1121,10 +1632,13 @@ mod tests {
         let import = |revision, search_values, reply: &str| {
             let record = Record {
                 startpos: INITIAL.into(),
-                moves: vec!["B1A3".into(), reply.into()],
-                search_values,
-                analysis_values: None,
-                comments: None,
+                branches: vec![],
+                main: SavedLine {
+                    moves: vec!["B1A3".into(), reply.into()],
+                    search_values,
+                    analysis_values: None,
+                    comments: None,
+                },
             };
             post_game(State(state.clone()), Ok(Json(Import { revision, record })))
         };

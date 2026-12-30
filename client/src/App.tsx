@@ -12,7 +12,12 @@ import { Analysis, Conflict, Game, request, streamSearch } from "./utils/connect
 import { received, searched } from "./utils/slices/position";
 import { useSelector } from "./utils/store";
 
-type ActiveSearch = { controller: AbortController; id?: number; stopping?: boolean };
+type ActiveSearch = {
+    controller: AbortController;
+    id?: number;
+    stopping?: boolean;
+    takeBack?: () => Promise<void>;
+};
 type Result = Analysis & { at: number; side: string; final: boolean };
 
 function App() {
@@ -144,23 +149,17 @@ function App() {
         [dispatch, game, finishAnalysis]
     );
     const seek = useCallback(
-        (n: number) => {
-            if (!playing && game && n >= 0 && n <= game.moves.length && n !== game.current)
-                void run(() => change("current", { current: n }));
+        (n: number, line?: number) => {
+            if (!playing && game && n >= 0 && (line !== undefined || (n <= game.moves.length && n !== game.current)))
+                void run(() => change("current", { current: n, line }));
         },
         [game, change, run, playing]
     );
     const commitMove = useCallback(
         async (move: string, analysis: Result | null) => {
             if (!game) return;
-            if (game.current < game.moves.length) {
-                if (game.moves[game.current] === move)
-                    return change("current", { current: game.current + 1 }, analysis);
-                if (!window.confirm(game.current + 1 + " 手目以降の棋譜を削除して指し直しますか？")) {
-                    setPlaying(false);
-                    return;
-                }
-            }
+            if (!game.forks && game.current < game.moves.length)
+                throw new Error("分岐を作成するにはサーバーを更新してください。");
             await change("move", { mfen: move }, analysis);
         },
         [game, change]
@@ -223,14 +222,14 @@ function App() {
                 );
             } catch (error) {
                 setResult(null);
-                if (controller.signal.aborted) return;
+                if (controller.signal.aborted) return active.takeBack?.();
                 throw error;
             } finally {
                 search.current = null;
                 clearInterval(timer);
                 setElapsed(null);
             }
-            if (controller.signal.aborted) return;
+            if (controller.signal.aborted) return active.takeBack?.();
             if (data.mfen === "resign") {
                 const message = "最善手が得られませんでした。時間の上限を延ばしてください。";
                 if (settings.mode === "match") throw new Error(message);
@@ -286,9 +285,36 @@ function App() {
             </main>
         );
     const supportsAnalysis = "comment" in game.evaluations[0];
+    const deletion = game.deletions?.find(({ side }) => !playing || (side === "b" ? black : white) === "人");
+    const deleteMove = () => {
+        if (!deletion) return;
+        const { ply, count } = deletion;
+        const extra = count - (game.moves.length - ply + 1);
+        const detail = extra ? "（別の分岐の " + extra + " 手を含む）" : "";
+        if (count > 1 && !window.confirm(ply + " 手目から先の " + count + " 手" + detail + "を削除しますか？")) return;
+        const remove = () => change("delete", { ply, count });
+        if (automatic && search.current) {
+            // The match search owns the foreground lock until it unwinds.
+            search.current.takeBack = remove;
+            search.current.controller.abort();
+        } else {
+            void run(remove);
+        }
+    };
     const reset = () => {
         if (window.confirm("棋譜を消去して初期局面に戻しますか？")) void run(() => change("board", {}));
     };
+    const exportRecord = () =>
+        run(async () => {
+            const record = await request("record?revision=" + game.revision);
+            const json = JSON.stringify(record, null, 2);
+            const url = URL.createObjectURL(new Blob([json], { type: "application/json" }));
+            const link = document.createElement("a");
+            link.href = url;
+            link.download = "alex-" + new Date().toISOString().slice(0, 19).replace(/:/g, "-") + "Z.json";
+            link.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        });
     const importRecord = (file: File) =>
         run(async () => {
             let record: unknown;
@@ -388,7 +414,9 @@ function App() {
                                 void stopSearch();
                             }}
                             reset={reset}
+                            deleteMove={deletion && (!busy || (automatic && searching)) ? deleteMove : undefined}
                             importRecord={importRecord}
+                            exportRecord={exportRecord}
                             status={
                                 reviewing
                                     ? "解析中（" + game.current + " / " + game.moves.length + " 手）"

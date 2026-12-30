@@ -5,6 +5,9 @@ export type Game = {
     mfen: string;
     startpos: string;
     moves: string[];
+    line: number;
+    forks: Record<number, { selected: number; choices: [number, string][] }>;
+    deletions: { ply: number; side: "b" | "w"; count: number }[];
     notation: Notation[];
     outcome: Outcome;
     evaluations: {

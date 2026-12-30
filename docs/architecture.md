@@ -10,7 +10,9 @@ GUI と CLI は Rust の [alex](../crates/alex/src/lib.rs) を共用します。
 
 ## 局面の取得と更新
 
-`GET /api/game` は開始局面 `startpos`、棋譜全体 `moves`、現在位置 `current`、現在の局面 `mfen`、評価値一覧 `evaluations`、合法手 `legal`、王手の有無 `check`、千日手の結果 `repetition`、更新番号 `revision` を返します。
+`GET /api/game` は開始局面 `startpos`、選択中の手順 `moves`、現在位置 `current`、現在の局面 `mfen`、評価値一覧 `evaluations`、合法手 `legal`、王手の有無 `check`、千日手の結果 `repetition`、更新番号 `revision` を返します。
+
+`line` は選択中の手順の番号です。本譜を 0 とし、分岐は作成順に 1 から番号を付けます。`forks` は選択中の手順にある分岐を手数ごとに返します。例えば `"2": {"selected": 1, "choices": [[0, "△歩g6"], [1, "△歩a6"]]}` は、2 手目に本譜の △歩g6 と分岐 1 の △歩a6 があり、後者を選んでいることを表します。分岐する前の評価値とコメントは全手順で共有します。
 
 `current` は開始局面から適用した手の数です。`0` が開始局面で、譲位だけの `D` も 1 件と数えます。手番は [MFEN](mfen.md) から読み取ります。
 
@@ -20,16 +22,20 @@ GUI と CLI は Rust の [alex](../crates/alex/src/lib.rs) を共用します。
 |---|---|
 | `GET /api/board` | 現在の局面を MFEN の文字列で取得する。 |
 | `POST /api/board` | 指定した `mfen` から新しい棋譜を始める。省略時は初期局面。 |
-| `POST /api/current` | `current` の位置へ移動する。以降の手も残る。 |
-| `POST /api/move` | `legal` から選んだ指し手を `mfen` に指定する。合法手と照合後、現在位置より先の手と評価値を置き換える。 |
-| `POST /api/game` | 棋譜を `record` に指定して読み込み、末尾へ移動する。`revision` は必須。 |
+| `POST /api/current` | `current` の位置へ移動する。`line` を指定すると手順も切り替える。 |
+| `POST /api/move` | `legal` から選んだ指し手を `mfen` に指定する。記録済みの手ならその手をたどり、途中で別の手を指した場合は分岐を作る。 |
+| `POST /api/delete` | 選択中の手順の `ply` 手目と、そこから続く全手順を削除し、直前の局面に戻る。削除する総手数 `count` と `revision` は必須。 |
+| `GET /api/record?revision=更新番号` | 本譜とすべての分岐を棋譜ファイルの形式で取得する。 |
+| `POST /api/game` | 棋譜を `record` に指定して読み込み、本譜の末尾へ移動する。`revision` は必須。 |
 | `POST /api/bestmove` | `time` に時間の上限（0.1 秒以上）を指定して現在の局面を検討する。`mfen` で別の局面も指定できる。 |
 | `POST /api/bestmove/stream` | 深さごとの途中経過と最終結果を順に返す。`time` には秒数のほか `null`（上限なし）を指定できる。 |
 | `POST /api/bestmove/stop` | `id` を指定し、該当する探索を切り上げる。 |
 
 POST の本文は JSON です。直近の `revision` を添えると、別のタブなどで局面が変わった場合に HTTP 409 が返ります。配信開始後は後述の `error` で通知します。その場合は `GET /api/game` で再取得します。
 
-[盤面](../client/src/components/board.tsx)は `legal` を選択中の駒と譲位の有無で絞り込みます。記録済みの手をたどるときは `/api/current` を使います。指し直しの確認は GUI が行うため、API から直接 `/api/move` を呼ぶと確認なしで続きが置き換わります。
+[盤面](../client/src/components/board.tsx)は `legal` を選択中の駒と譲位の有無で絞り込みます。手順の切り替え時は共通の局面まで指し手を戻してから、選択した手順を再生します。
+
+`deletions` は現在位置までに先手・後手が最後に指した手を新しい順に返します。各要素は手数 `ply`、指した側 `side`（`b` または `w`）、その手を含めて削除される総手数 `count` を持ちます。譲位だけの `D` では手番が変わりません。対局中は人間が指した最新の手を選びます。削除時はサーバーで総手数を再計算し、不一致なら HTTP 409 を返します。削除後は分岐番号を詰め、親の参照も更新します。
 
 ## 棋譜ファイル
 
@@ -39,11 +45,16 @@ POST の本文は JSON です。直近の `revision` を添えると、別のタ
   "moves": ["B1A3", "G7G6"],
   "search_values": [12, null, 7],
   "analysis_values": [10, -5, 9],
-  "comments": ["評価値 +10（先手視点） 読み筋 ▲騎a3 △歩g6", null, null]
+  "comments": ["評価値 +10（先手視点） 読み筋 ▲騎a3 △歩g6", null, null],
+  "branches": [
+    {"parent": 0, "from": 1, "moves": ["A7A6", "B2B3"], "analysis_values": [15, 8]}
+  ]
 }
 ```
 
-対局の `search_values` と解析・検討の `analysis_values` はそれぞれ省略できます。旧形式の `search_values` は対局の値として扱います。先頭は開始局面、以降は各手の直後の探索値で、先手有利が正、未検討が `null` です。読み込み時は別の `Game` で全手を再生して静的評価値を計算し、検証と更新番号の再確認に成功した場合だけ共有棋譜を置き換えます。
+本譜は従来と同じ形式です。`branches` は分岐があるときだけ保存します。`parent` は本譜または先に収録した分岐の番号、`from` は開始局面から親と共有する手数です。上の例では本譜の 1 手目 `B1A3` の後に `A7A6` と指して分岐します。分岐内の指し手・評価値・コメントは、分岐後の手だけを順に並べます。
+
+対局の `search_values` と解析・検討の `analysis_values` はそれぞれ省略できます。旧形式の `search_values` は対局の値として扱います。本譜の先頭は開始局面、以降は各手の直後の探索値で、先手有利が正、未検討が `null` です。読み込み時は別の `Game` で全手を再生して静的評価値を計算し、検証と更新番号の再確認に成功した場合だけ共有棋譜を置き換えます。
 
 `comments` は開始局面を先頭に、各局面の解析時の評価値と 1 位の読み筋を文字列で保存します。コメントのない局面は `null`、全局面にコメントがなければ配列を省略します。検討で `analysis_values` が変わってもコメントは保持します。
 

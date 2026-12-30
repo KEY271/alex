@@ -19,9 +19,11 @@ async fn main() {
     let args: Vec<String> = env::args().collect();
     let mut app = Router::new()
         .route("/api/game", get(api::get_game).post(api::post_game))
+        .route("/api/record", get(api::get_record))
         .route("/api/board", get(get_board))
         .route("/api/board", post(post_board))
         .route("/api/move", post(post_move))
+        .route("/api/delete", post(api::post_delete))
         .route("/api/current", post(post_current))
         .route("/api/bestmove", post(post_bestmove))
         .route("/api/bestmove/stream", post(api::post_stream))
