@@ -27,6 +27,7 @@ type Props = {
 function Record({ game, seek }: Pick<Props, "game" | "seek">) {
     const { moves, current, line = 0, forks = {} } = game;
     const mainFork = Object.entries(forks).find(([, fork]) => fork.choices[0][0] === 0 && fork.selected !== 0);
+    const activeComment = game.evaluations[current].comment;
     const active = useRef<HTMLDivElement>(null);
     useEffect(() => {
         const row = active.current;
@@ -36,7 +37,7 @@ function Record({ game, seek }: Pick<Props, "game" | "seek">) {
             else if (row.offsetTop + row.offsetHeight > list.scrollTop + list.clientHeight)
                 list.scrollTop = row.offsetTop + row.offsetHeight - list.clientHeight;
         }
-    }, [current, line]);
+    }, [current, line, activeComment]);
     const controls = [
         ["先頭", 0, "M6 5v14M18 5l-8 7 8 7"],
         ["一手戻る", current - 1, "M15 5l-8 7 8 7"],
@@ -81,6 +82,7 @@ function Record({ game, seek }: Pick<Props, "game" | "seek">) {
             <div className="rows relative flex-1 overflow-y-auto border border-black bg-white">
                 {["開始局面", ...moves].map((move, i) => {
                     const fork = forks[i];
+                    const comment = game.evaluations[i].comment;
                     return (
                         <div key={i} ref={i === current ? active : null} className="flex items-center">
                             <button
@@ -91,11 +93,15 @@ function Record({ game, seek }: Pick<Props, "game" | "seek">) {
                                 onClick={() => seek(i)}>
                                 <small className="text-center">{i}</small>
                                 <span className="whitespace-nowrap">{game.notation?.[i - 1]?.text ?? move}</span>
-                                {game.evaluations[i].comment && (
-                                    <span
-                                        title={game.evaluations[i].comment ?? undefined}
-                                        className="mx-2 truncate text-xs text-emerald-950">
-                                        {game.evaluations[i].comment}
+                                {comment && (
+                                    <span title={comment} className="mx-2 min-w-0 text-xs text-emerald-950">
+                                        {comment.split(/\r?\n/).map((text, index) => (
+                                            <span
+                                                key={index}
+                                                className="block min-h-4 overflow-hidden text-ellipsis whitespace-pre">
+                                                {text}
+                                            </span>
+                                        ))}
                                     </span>
                                 )}
                             </button>

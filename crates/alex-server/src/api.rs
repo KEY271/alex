@@ -97,6 +97,30 @@ enum ScoreKind {
     Review,
 }
 
+fn review_comment(score: Value, line: &str, previous: Option<&str>) -> String {
+    let mut comment = format!("評価値 {score:+}（先手視点） 読み筋 {line}");
+    let Some(text) = previous.filter(|s| !s.is_empty()) else {
+        return comment;
+    };
+    // Older records store the generated line and notes in the same string.
+    let (first, rest) = text
+        .split_once('\n')
+        .map_or((text, None), |(head, tail)| (head, Some(tail)));
+    let generated = first
+        .strip_prefix("評価値 ")
+        .and_then(|s| s.split_once("（先手視点） 読み筋 "))
+        .is_some_and(|(value, pv)| {
+            value.starts_with(['+', '-'])
+                && value.parse::<Value>().is_ok()
+                && pv.starts_with(['▲', '△'])
+        });
+    if let Some(notes) = if generated { rest } else { Some(text) } {
+        comment.push('\n');
+        comment.push_str(notes);
+    }
+    comment
+}
+
 impl Evaluation {
     fn set(&mut self, kind: ScoreKind, score: Option<Value>) {
         match kind {
@@ -865,7 +889,7 @@ impl Analysis {
                         .chain(first.outcome)
                         .collect::<Vec<_>>()
                         .join(" ");
-                    let comment = format!("評価値 {score:+}（先手視点） 読み筋 {line}");
+                    let comment = review_comment(score, &line, evaluation.comment.as_deref());
                     evaluation.comment = Some(comment.clone());
                     best.comment = Some(comment);
                 }
@@ -1340,10 +1364,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn review_preserves_notes_and_replaces_only_the_first_generated_line() {
+        let notes = "評価値 +10 でも注意\r\n\r\n  ▲騎a3 を検討\n";
+        let first = review_comment(10, "▲騎a3 △歩g6", Some(notes));
+        assert_eq!(
+            first,
+            format!("評価値 +10（先手視点） 読み筋 ▲騎a3 △歩g6\n{notes}")
+        );
+        let next = review_comment(-12, "△歩a6", Some(&first));
+        assert_eq!(
+            next,
+            format!("評価値 -12（先手視点） 読み筋 △歩a6\n{notes}")
+        );
+        let old = "評価値 -12（先手視点） 読み筋 △歩a6";
+        assert_eq!(
+            review_comment(0, "▲騎a3", Some(old)),
+            review_comment(0, "▲騎a3", None)
+        );
+        assert_eq!(review_comment(-12, "△歩a6", Some("")), old);
+    }
+
     #[tokio::test]
     async fn only_review_records_the_top_line_and_its_original_score() {
         let state = Arc::new(Mutex::new(Game::default()));
         let _ = state.lock().unwrap().play("B1A3").unwrap();
+        state.lock().unwrap().current_evaluation().comment = Some("候補手\n次の一手".into());
         let search = |score_kind| {
             post_bestmove(
                 State(state.clone()),
@@ -1364,7 +1410,10 @@ mod tests {
             .map(|m| m.text.as_str())
             .collect::<Vec<_>>()
             .join(" ");
-        let expected = format!("評価値 {:+}（先手視点） 読み筋 {line}", -first.value);
+        let expected = format!(
+            "評価値 {:+}（先手視点） 読み筋 {line}\n候補手\n次の一手",
+            -first.value
+        );
         assert_eq!(review.comment.as_ref(), Some(&expected));
         for kind in [ScoreKind::Analysis, ScoreKind::Match] {
             assert!(search(kind).await.unwrap().comment.is_none());
