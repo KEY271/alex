@@ -1,0 +1,56 @@
+--- a/crates/alex/src/search.rs
++++ b/crates/alex/src/search.rs
+@@ -291,6 +291,15 @@
+     )
+ }
+
++pub fn search_timed(position: &mut Position, ms: u64, evaluator: &Evaluator) -> Option<SearchInfo> {
++    run(position, 1, || {
++        let duration = Duration::from_millis(ms);
++        let mut context = SearchContext::new(duration);
++        context.timer = TimeKeeper::new(duration, evaluator);
++        Some(context)
++    }, |_| {})
++}
++
+ /// Deterministic search for training. Returns None if no iteration completed.
+ pub fn search_nodes(
+     position: &mut Position,
+--- a/crates/alex-trainer/src/main.rs
++++ b/crates/alex-trainer/src/main.rs
+@@ -6,7 +6,7 @@
+     movegen::{GenType, MoveList},
+     nnue::Network,
+     position::{Position, Repetition, INITIAL},
+-    search::{search_candidates, search_nodes},
++    search::{search_candidates, search_timed},
+     types::{
+         get_from, get_move_type, get_to, is_demise, move_to_mfen, Move, MoveType, Side,
+         Value as Score,
+@@ -192,7 +192,7 @@
+             }
+             mv
+         } else {
+-            search_nodes(&mut p, nodes, model).map(|info| {
++            search_timed(&mut p, nodes, model).map(|info| {
+                 search = Some((info.value, info.depth));
+                 info.mv
+             })
+@@ -219,7 +219,7 @@
+         moves.push(move_to_mfen(mv, p.side));
+         p.do_move(mv, None);
+     };
+-    let mut game = json!({"startpos":INITIAL,"seed":seed,"nodes":nodes,"opening":opening,"moves":moves,"black_score":score,"reason":reason,"fallbacks":fallbacks});
++    let mut game = json!({"startpos":INITIAL,"seed":seed,"ms":nodes,"opening":opening,"moves":moves,"black_score":score,"reason":reason,"fallbacks":fallbacks});
+     if diverse {
+         game["profile"] = json!(group);
+         game["searches"] = json!(searches);
+@@ -234,7 +234,7 @@
+ fn model(path: &str) -> Result<Evaluator, Box<dyn Error>> {
+     let data = fs::read(path)?;
+     if data.starts_with(b"ALXNNUE") {
+-        Ok(Evaluator::Neural(Box::new(Network::load(&data)?)))
++        Ok(Evaluator::Hybrid(Box::new(Network::load(&data)?)))
+     } else {
+         Ok(Evaluator::new(serde_json::from_slice(&data)?))
+     }
