@@ -13,7 +13,9 @@ enum Stage {
     CapturesInit,
     Captures,
     NonCapturesInit,
-    TacticalInit,
+    EvasionsInit,
+    QuiescenceInit,
+    OrdinaryEvasions,
     Ordered,
 }
 
@@ -54,12 +56,17 @@ fn action(mv: Move) -> usize {
     get_move_type(mv) as usize * SQUARE_NB + get_to(mv) as usize
 }
 
-fn capture_index(position: &Position, mv: Move) -> usize {
-    let attacker = if get_move_type(mv) == MoveType::Shoot {
+// A shot leaves the arrow on the target and the archer at its source.
+fn capturing_piece(position: &Position, mv: Move) -> PieceType {
+    if get_move_type(mv) == MoveType::Shoot {
         PieceType::Arrow
     } else {
         position.grid[get_from(mv) as usize].pt()
-    };
+    }
+}
+
+fn capture_index(position: &Position, mv: Move) -> usize {
+    let attacker = capturing_piece(position, mv);
     ((position.side as usize * PIECE_TYPE_NB + attacker as usize) * SQUARE_NB + get_to(mv) as usize)
         * PIECE_TYPE_NB
         + get_capture(mv) as usize
@@ -179,6 +186,21 @@ fn select_best(moves: &mut [ExtMove], cur: &mut usize) -> Option<Move> {
     }
 }
 
+// Estimate the cost of a recapture from the current attack map. Pins and
+// newly opened lines can change the exchange, so this only orders moves.
+fn order_quiescence_captures(moves: &mut [ExtMove], position: &Position) {
+    if moves.len() < 2 {
+        return;
+    }
+    for m in moves.iter_mut() {
+        m.score = PIECE_VALUES[get_capture(m.mv) as usize];
+        if position.is_attacked(get_to(m.mv), position.side) {
+            m.score -= PIECE_VALUES[capturing_piece(position, m.mv) as usize];
+        }
+    }
+    moves.sort_by_key(|m| -m.score);
+}
+
 impl MovePicker {
     pub fn new(position: &Position) -> Self {
         Self::for_search(position, None, None)
@@ -208,7 +230,7 @@ impl MovePicker {
             cur: 0,
             moves,
             stage: if position.checkers() != 0 {
-                Stage::TacticalInit
+                Stage::EvasionsInit
             } else {
                 Stage::CapturesInit
             },
@@ -219,7 +241,7 @@ impl MovePicker {
         MovePicker {
             cur: 0,
             moves: MoveList::new(),
-            stage: Stage::TacticalInit,
+            stage: Stage::QuiescenceInit,
             preferred: None,
             preferred_pending: false,
         }
@@ -244,6 +266,12 @@ impl MovePicker {
             }
         }
         None
+    }
+
+    fn order_evasions(&mut self, position: &Position, order: Option<&MoveOrdering>) {
+        let moves = self.moves.slice_mut(0);
+        score_captures(moves, position, order);
+        moves.sort_by_key(|m| -m.score);
     }
 
     fn next_generated(
@@ -277,20 +305,31 @@ impl MovePicker {
                     }
                     self.stage = Stage::Ordered;
                 }
-                Stage::TacticalInit => {
-                    let kind = if position.checkers() != 0 {
-                        GenType::Evasion
-                    } else {
-                        GenType::Captures
-                    };
-                    self.moves.generate(position, kind);
-                    let moves = self.moves.slice_mut(0);
-                    score_captures(moves, position, ordering.map(|(order, _)| order));
-                    // Keep generation order among equal victims and quiet evasions.
-                    moves.sort_by_key(|m| -m.score);
+                Stage::EvasionsInit => {
+                    self.moves.generate(position, GenType::Evasion);
+                    self.order_evasions(position, ordering.map(|(order, _)| order));
                     self.stage = Stage::Ordered;
                 }
-                Stage::Ordered => {
+                Stage::QuiescenceInit if position.checkers() == 0 => {
+                    self.moves.generate(position, GenType::Captures);
+                    order_quiescence_captures(self.moves.slice_mut(0), position);
+                    self.stage = Stage::Ordered;
+                }
+                Stage::QuiescenceInit => {
+                    // A transfer can combine with almost every move on the board.
+                    // Try ordinary evasions before generating that larger list.
+                    self.moves.generate_ordinary_evasions(position);
+                    self.order_evasions(position, None);
+                    self.stage = Stage::OrdinaryEvasions;
+                }
+                Stage::OrdinaryEvasions if self.cur == self.moves.size => {
+                    self.moves.size = 0;
+                    self.cur = 0;
+                    self.moves.generate_transfer_evasions(position);
+                    self.order_evasions(position, None);
+                    self.stage = Stage::Ordered;
+                }
+                Stage::OrdinaryEvasions | Stage::Ordered => {
                     if self.cur < self.moves.size {
                         let mv = self.moves.at(self.cur).mv;
                         self.cur += 1;
@@ -379,6 +418,58 @@ mod tests {
     fn quiescence_prioritizes_more_valuable_victims() {
         let position = "7k/8/8/8/8/l1n5/8/1N5K b - 0 0".parse().unwrap();
         assert_capture_order(&position, MovePicker::qsearch());
+    }
+
+    #[test]
+    fn quiescence_prefers_free_light_infantry_to_a_defended_knight() {
+        let p: Position = "7k/8/8/8/2l5/l1n5/8/1N5K b - 0 0".parse().unwrap();
+        let mut picker = MovePicker::qsearch();
+        for name in ["B1A3", "B1C3"] {
+            assert_eq!(
+                picker.next_move(&p),
+                Some(p.read_move(name.into()).unwrap())
+            );
+        }
+        assert_eq!(picker.next_move(&p), None);
+    }
+
+    #[test]
+    fn a_defended_shot_risks_only_the_arrow() {
+        let p: Position = "7k/8/8/8/2l5/2n5/l7/C6K b - 0 0".parse().unwrap();
+        let mut list = MoveList::new();
+        list.generate(&p, GenType::Captures);
+        order_quiescence_captures(list.slice_mut(0), &p);
+        let shot = p.read_move("A1C3S".into()).unwrap();
+        let m = list.slice(0).iter().find(|m| m.mv == shot).unwrap();
+        assert_eq!(
+            m.score,
+            PIECE_VALUES[PieceType::Knight as usize] - PIECE_VALUES[PieceType::Arrow as usize]
+        );
+    }
+
+    #[test]
+    fn quiescence_defers_transfers_without_losing_evasions() {
+        use crate::types::is_demise;
+        for (mfen, only_transfers) in [
+            ("7k/8/8/8/8/8/4l3/2NPK3 b LNR 0 0", false),
+            ("k6p/3N4/1K6/8/B7/8/8/8 w - 0 0", true),
+        ] {
+            let p: Position = mfen.parse().unwrap();
+            assert_ne!(p.checkers(), 0);
+            let mut picker = MovePicker::qsearch();
+            let mut actual: Vec<_> = std::iter::from_fn(|| picker.next_move(&p))
+                .filter(|&mv| p.is_legal(mv))
+                .collect();
+            let split = actual.iter().position(|&mv| is_demise(mv)).unwrap();
+            assert_eq!(split == 0, only_transfers);
+            assert!(actual[split..].iter().all(|&mv| is_demise(mv)));
+            let mut legal = MoveList::new();
+            legal.generate(&p, GenType::Legal);
+            let mut expected: Vec<_> = legal.slice(0).iter().map(|m| m.mv).collect();
+            actual.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]

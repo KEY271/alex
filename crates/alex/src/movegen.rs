@@ -279,6 +279,11 @@ impl MoveList {
 
     /// Generates moves to evade.
     fn generate_evasion(&mut self, position: &Position) {
+        self.generate_transfer_evasions(position);
+        self.generate_ordinary_evasions(position);
+    }
+
+    pub(crate) fn generate_transfer_evasions(&mut self, position: &Position) {
         if position.transfer_recipient().is_some() {
             let start = self.size;
             self.generate(position, GenType::All);
@@ -286,7 +291,9 @@ impl MoveList {
                 s.mv |= MOVE_DEMISE;
             }
         }
+    }
 
+    pub(crate) fn generate_ordinary_evasions(&mut self, position: &Position) {
         let crown_sq = position.crown_sq(position.side);
         let mut checkers_count = 0;
         let mut attacks = 0;

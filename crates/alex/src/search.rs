@@ -1238,22 +1238,20 @@ fn qsearch(
         return Some(stand_pat);
     }
 
-    // Only reuse selective bounds in other zero-window probes.
+    // Outside check, a stored entry rules out mate in one on any path.
+    // Reusing its score still requires a matching history and a scout window.
     let (key, history) = position.table_keys();
     let scout = beta == alpha + 1;
-    if scout {
-        keeper.stats.qtt_probes += 1;
-        if let Some(entry) = keeper.qtable.as_ref().and_then(|table| table.probe(key)) {
+    keeper.stats.qtt_probes += 1;
+    if let Some(entry) = keeper.qtable.as_ref().and_then(|table| table.probe(key)) {
+        if scout {
             if let Some(value) = entry.cutoff(history, 0, alpha, beta) {
                 keeper.stats.qtt_cutoffs += 1;
                 keeper.visited |= entry.visited;
                 return Some(value);
             }
         }
-    }
-    // A stand-pat or table cutoff already proves the requested bound.
-    // In check the tactical picker searches every legal evasion.
-    if position.checkers() == 0 && position.mate_in_one().is_some() {
+    } else if position.checkers() == 0 && position.mate_in_one().is_some() {
         return Some(VALUE_WIN);
     }
     let parent = std::mem::take(&mut keeper.visited);
