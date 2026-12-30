@@ -1,6 +1,8 @@
 # 評価関数の学習と対戦
 
-[alex-trainer](../crates/alex-trainer/src/main.rs) で自己対局と対戦を行い、Python で評価関数を学習します。GUI と CLI は [Stage 6 に終盤補正を加えた評価関数](nnue.md)を使います。[Stage 6 の学習](stage6.md)を再現できるよう、学習用の `generate`、`diverse`、`label`、`label-mixed` は補正前の Stage 5 を使います。
+[alex-trainer](../crates/alex-trainer/src/main.rs) で自己対局と対戦を行い、Python で評価関数を学習します。GUI と CLI は [Stage 7 に終盤補正を加えた評価関数](nnue.md)を使います。[Stage 7 の学習](stage7.md)では、[専用スクリプト](../training/stage7/README.md)で Stage 6 を教師にした実験用のコピーを作成します。
+
+[Stage 6 の学習](stage6.md)を再現できるよう、学習用の `generate`、`diverse`、`label`、`label-mixed` は補正前の Stage 5 を使います。
 
 ## 準備
 

@@ -39,10 +39,10 @@ pub static STAGE5: LazyLock<Evaluator> = LazyLock::new(|| {
     Evaluator::Neural(Box::new(network))
 });
 
-/// Stage 6 threats-p100 with the endgame adjustment for search and the GUI.
+/// Stage 7 m50-p200 with the endgame adjustment for search and the GUI.
 pub static HYBRID: LazyLock<Evaluator> = LazyLock::new(|| {
-    let network = crate::nnue::Network::load(include_bytes!("../../../training/nnue/stage6.nnue"))
-        .expect("Invalid embedded Stage 6 NNUE");
+    let network = crate::nnue::Network::load(include_bytes!("../../../training/nnue/stage7.nnue"))
+        .expect("Invalid embedded Stage 7 NNUE");
     Evaluator::Hybrid(Box::new(network))
 });
 

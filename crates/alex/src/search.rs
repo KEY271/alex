@@ -1422,12 +1422,12 @@ mod tests {
         let position: Position = START.parse().unwrap();
         let mut context = SearchContext::new(Duration::MAX);
         assert!(std::ptr::eq(context.timer.evaluator, &*HYBRID));
-        let stage6 =
-            crate::nnue::Network::load(include_bytes!("../../../training/nnue/stage6.nnue"))
+        let stage7 =
+            crate::nnue::Network::load(include_bytes!("../../../training/nnue/stage7.nnue"))
                 .unwrap();
         assert_eq!(
             context.timer.evaluate(&position),
-            stage6.evaluate(&position)
+            stage7.evaluate(&position)
         );
         assert!(context.timer.accumulator.is_some());
         assert!(matches!(*DEFAULT, Evaluator::Classical(_)));

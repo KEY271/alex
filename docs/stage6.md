@@ -1,6 +1,6 @@
 # Stage 6 の学習とモデル比較
 
-2026 年 12 月 29 日に [`threats-p100`](../training/nnue/stage6.nnue) を採用しました。GUI と CLI はこのモデルに[従来の終盤補正](nnue.md)を加えます。評価値による早期終局は行いません。
+2026 年 12 月 29 日に [`threats-p100`](../training/nnue/stage6.nnue) を採用しました。現在の標準モデルは [Stage 7](stage7.md) です。Stage 6 の採用時には GUI と CLI でこのモデルに[従来の終盤補正](nnue.md)を加え、評価値による早期終局は行いませんでした。
 
 ## 学習条件
 
