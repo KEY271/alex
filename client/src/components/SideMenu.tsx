@@ -27,7 +27,6 @@ type Props = {
 function Record({ game, seek }: Pick<Props, "game" | "seek">) {
     const { moves, current, line = 0, forks = {} } = game;
     const mainFork = Object.entries(forks).find(([, fork]) => fork.choices[0][0] === 0 && fork.selected !== 0);
-    const activeComment = game.evaluations[current].comment;
     const active = useRef<HTMLDivElement>(null);
     useEffect(() => {
         const row = active.current;
@@ -37,7 +36,7 @@ function Record({ game, seek }: Pick<Props, "game" | "seek">) {
             else if (row.offsetTop + row.offsetHeight > list.scrollTop + list.clientHeight)
                 list.scrollTop = row.offsetTop + row.offsetHeight - list.clientHeight;
         }
-    }, [current, line, activeComment]);
+    }, [current, line]);
     const controls = [
         ["先頭", 0, "M6 5v14M18 5l-8 7 8 7"],
         ["一手戻る", current - 1, "M15 5l-8 7 8 7"],
@@ -46,7 +45,7 @@ function Record({ game, seek }: Pick<Props, "game" | "seek">) {
     ] as const;
     return (
         <section className="flex min-h-0 min-w-0 flex-1 flex-col gap-1">
-            <h2 className="flex items-center justify-between">
+            <h2 className="flex h-6 shrink-0 items-center justify-between whitespace-nowrap">
                 {line ? <span className="text-sm font-bold text-blue-900">分岐 {line}</span> : "棋譜"}
                 {mainFork && (
                     <button className="text-sm text-blue-900 underline" onClick={() => seek(Number(mainFork[0]), 0)}>
@@ -84,7 +83,7 @@ function Record({ game, seek }: Pick<Props, "game" | "seek">) {
                     const fork = forks[i];
                     const comment = game.evaluations[i].comment;
                     return (
-                        <div key={i} ref={i === current ? active : null} className="flex items-center">
+                        <div key={i} ref={i === current ? active : null} className="flex h-6 items-center">
                             <button
                                 title={game.notation?.[i - 1]?.description}
                                 className="grid min-w-0 flex-1 grid-cols-[2rem_max-content_minmax(0,1fr)] items-center
@@ -94,14 +93,8 @@ function Record({ game, seek }: Pick<Props, "game" | "seek">) {
                                 <small className="text-center">{i}</small>
                                 <span className="whitespace-nowrap">{game.notation?.[i - 1]?.text ?? move}</span>
                                 {comment && (
-                                    <span title={comment} className="mx-2 min-w-0 text-xs text-emerald-950">
-                                        {comment.split(/\r?\n/).map((text, index) => (
-                                            <span
-                                                key={index}
-                                                className="block min-h-4 overflow-hidden text-ellipsis whitespace-pre">
-                                                {text}
-                                            </span>
-                                        ))}
+                                    <span title={comment} className="mx-2 h-4 truncate text-xs text-emerald-950">
+                                        {comment.split(/[\r\n]/, 1)[0]}
                                     </span>
                                 )}
                             </button>

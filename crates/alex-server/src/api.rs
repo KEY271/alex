@@ -11,7 +11,7 @@ use alex::{
     eval::HYBRID,
     position::{Position, Repetition, INITIAL},
     search::{search_with_progress, SearchInfo},
-    types::{move_to_mfen, Move, Side, Value, MOVE_DEMISE},
+    types::{move_to_mfen, Move, Side, Value, MAX_PLY, MOVE_DEMISE},
 };
 use axum::{
     body::Body,
@@ -97,24 +97,29 @@ enum ScoreKind {
     Review,
 }
 
+fn parse_review(text: &str) -> Option<(Value, &str)> {
+    let (value, pv) = text
+        .lines()
+        .next()?
+        .strip_prefix("評価値 ")?
+        .split_once("（先手視点） 読み筋 ")?;
+    if !value.starts_with(['+', '-']) || !pv.starts_with(['▲', '△']) {
+        return None;
+    }
+    Some((value.parse().ok()?, pv))
+}
+
 fn review_comment(score: Value, line: &str, previous: Option<&str>) -> String {
     let mut comment = format!("評価値 {score:+}（先手視点） 読み筋 {line}");
     let Some(text) = previous.filter(|s| !s.is_empty()) else {
         return comment;
     };
-    // Older records store the generated line and notes in the same string.
-    let (first, rest) = text
-        .split_once('\n')
-        .map_or((text, None), |(head, tail)| (head, Some(tail)));
-    let generated = first
-        .strip_prefix("評価値 ")
-        .and_then(|s| s.split_once("（先手視点） 読み筋 "))
-        .is_some_and(|(value, pv)| {
-            value.starts_with(['+', '-'])
-                && value.parse::<Value>().is_ok()
-                && pv.starts_with(['▲', '△'])
-        });
-    if let Some(notes) = if generated { rest } else { Some(text) } {
+    let notes = if parse_review(text).is_some() {
+        text.split_once('\n').map(|(_, tail)| tail)
+    } else {
+        Some(text)
+    };
+    if let Some(notes) = notes {
         comment.push('\n');
         comment.push_str(notes);
     }
@@ -169,6 +174,7 @@ pub struct Snapshot {
     line: usize,
     forks: BTreeMap<usize, Fork>,
     deletions: Vec<Deletion>,
+    saved_review: Option<Variation>,
     outcome: Option<&'static str>,
     evaluations: Vec<Evaluation>,
     current: usize,
@@ -336,15 +342,22 @@ impl Game {
     fn snapshot(&self) -> Json<Snapshot> {
         let legal = self.legal();
         let moves = (0..self.path.len()).map(|i| self.recorded(i));
+        let evaluations: Vec<_> = std::iter::once(self.initial.clone())
+            .chain(moves.clone().map(|m| m.evaluation.clone()))
+            .collect();
+        let saved_review = evaluations[self.current]
+            .comment
+            .as_deref()
+            .and_then(parse_review)
+            .and_then(|(value, pv)| Variation::from_review(&self.position, value, pv));
         Json(Snapshot {
             mfen: self.position.to_string(),
             startpos: self.startpos.clone(),
             line: self.selected(),
             forks: self.forks(),
             deletions: self.deletions(),
-            evaluations: std::iter::once(self.initial.clone())
-                .chain(moves.clone().map(|m| m.evaluation.clone()))
-                .collect(),
+            saved_review,
+            evaluations,
             moves: moves.clone().map(|m| m.mfen.clone()).collect(),
             notation: moves.map(|m| m.notation.clone()).collect(),
             outcome: notation::outcome(&self.position, legal.is_empty()),
@@ -541,8 +554,18 @@ impl SavedLine {
         }
         let restore = |evaluation: &mut Evaluation, i: usize| {
             evaluation.search_value = self.search_values.as_ref().and_then(|v| v[i]);
-            evaluation.analysis_value = self.analysis_values.as_ref().and_then(|v| v[i]);
             evaluation.comment = self.comments.as_ref().and_then(|v| v[i].clone());
+            evaluation.analysis_value =
+                self.analysis_values
+                    .as_ref()
+                    .and_then(|v| v[i])
+                    .or_else(|| {
+                        evaluation
+                            .comment
+                            .as_deref()
+                            .and_then(parse_review)
+                            .map(|(score, _)| score)
+                    });
         };
         if id == 0 {
             restore(&mut game.initial, 0);
@@ -718,6 +741,48 @@ struct Variation {
     notation: Vec<Notation>,
     positions: Vec<String>,
     outcome: Option<&'static str>,
+}
+
+impl Variation {
+    // Review comments use Black's perspective, even when White is to move.
+    fn from_review(root: &Position, value: Value, text: &str) -> Option<Self> {
+        let mut position = root.clone();
+        let mut positions = vec![root.to_string()];
+        let mut notation = Vec::new();
+        let mut moves = Vec::new();
+        let mut words = text.split_whitespace().peekable();
+        let mut legal = position.playable_moves();
+        while let Some(&word) = words.peek() {
+            if !word.starts_with(['▲', '△']) {
+                break;
+            }
+            if moves.len() >= MAX_PLY || position.repetition().is_some() {
+                return None;
+            }
+            let side = position.side;
+            let (mv, label) = notation::play_text(&mut position, word, &legal)?;
+            moves.push(move_to_mfen(mv, side));
+            notation.push(label);
+            positions.push(position.to_string());
+            legal = position.playable_moves();
+            words.next();
+        }
+        let outcome = notation::outcome(&position, legal.is_empty());
+        if let Some(result) = words.next() {
+            if Some(result) != outcome || words.next().is_some() {
+                return None;
+            }
+        }
+        let mut moves = moves.into_iter();
+        Some(Self {
+            mfen: moves.next()?,
+            value,
+            pv: moves.collect(),
+            notation,
+            positions,
+            outcome,
+        })
+    }
 }
 
 #[derive(Serialize, Default)]
@@ -1365,6 +1430,52 @@ mod tests {
     }
 
     #[test]
+    fn comments_restore_scores_and_replay_on_the_selected_line() {
+        let record: Record = serde_json::from_value(serde_json::json!({
+            "startpos": INITIAL,
+            "moves": ["B1A3"],
+            "comments": ["評価値 +10（先手視点） 読み筋 ▲譲位 ▲騎a3\nメモ", "候補手を検討"],
+            "branches": [{
+                "parent": 0, "from": 0, "moves": ["A2A3"],
+                "analysis_values": [null],
+                "comments": ["評価値 -17（先手視点） 読み筋 △歩a6 ▲歩b3\r\n別の手も検討"]
+            }]
+        }))
+        .unwrap();
+        let mut game = record.replay().unwrap();
+        assert!(game.snapshot().saved_review.is_none());
+        let start = game.seek(0).unwrap();
+        assert_eq!(start.evaluations[0].analysis_value, Some(10));
+        let first = start.saved_review.as_ref().unwrap();
+        assert_eq!(first.mfen, "D");
+        assert_eq!(first.pv, ["B1A3"]);
+        assert_eq!(first.positions[0], INITIAL);
+        let branch = game.select(1, 1).unwrap();
+        let saved = branch.saved_review.as_ref().unwrap();
+        assert_eq!(branch.evaluations[1].analysis_value, Some(-17));
+        assert_eq!(saved.value, -17);
+        assert_eq!(saved.mfen, "A7A6");
+        assert_eq!(saved.pv, ["B2B3"]);
+        assert_eq!(saved.positions.len(), 3);
+        assert_eq!(saved.positions[0], branch.mfen);
+        assert_eq!(saved.positions[1], game.play("A7A6").unwrap().mfen);
+        assert_eq!(saved.positions[2], game.play("B2B3").unwrap().mfen);
+    }
+
+    #[test]
+    fn invalid_review_lines_do_not_change_the_game_or_enable_replay() {
+        let mut game = Game::default();
+        for text in ["△歩g6", "▲騎a3 △歩a1", "▲騎a3 先手勝ち", "▲騎a3+"] {
+            let comment = review_comment(5, text, None);
+            game.initial.comment = Some(comment.clone());
+            let snapshot = game.snapshot();
+            assert!(snapshot.saved_review.is_none());
+            assert_eq!(snapshot.mfen, INITIAL);
+            assert_eq!(snapshot.evaluations[0].comment.as_ref(), Some(&comment));
+        }
+    }
+
+    #[test]
     fn review_preserves_notes_and_replaces_only_the_first_generated_line() {
         let notes = "評価値 +10 でも注意\r\n\r\n  ▲騎a3 を検討\n";
         let first = review_comment(10, "▲騎a3 △歩g6", Some(notes));
@@ -1671,7 +1782,9 @@ mod tests {
             restored.evaluations[1].static_value,
             transfer.evaluations[1].static_value
         );
-        assert_eq!(state.lock().unwrap().seek(1).unwrap().mfen, transfer.mfen);
+        let replay = state.lock().unwrap().seek(1).unwrap();
+        assert_eq!(replay.mfen, transfer.mfen);
+        assert_eq!(replay.saved_review.as_ref().unwrap().value, 12);
     }
 
     #[tokio::test]

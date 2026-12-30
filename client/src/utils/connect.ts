@@ -9,6 +9,7 @@ export type Game = {
     forks: Record<number, { selected: number; choices: [number, string][] }>;
     deletions: { ply: number; side: "b" | "w"; count: number }[];
     notation: Notation[];
+    saved_review: Variation | null;
     outcome: Outcome;
     evaluations: {
         static_value: number;

@@ -348,7 +348,13 @@ function App() {
             }
         });
     const analysisStatus = searching ? "検討中" : "検討モード（探索停止中）";
-    const showArrows = !playing && (!busy || reviewing) && (result?.final || (elapsed ?? 0) >= 0.2);
+    const saved = !playing && !searching && !result && !error ? game.saved_review : null;
+    const variations = result?.variations ?? (saved ? [saved] : []);
+    const resultPly = result?.at ?? game.current;
+    const showArrows =
+        !playing &&
+        (!busy || reviewing) &&
+        (saved || (result?.at === game.current && (result.final || (elapsed ?? 0) >= 0.2)));
     const outcome = game.outcome ?? game.repetition ?? (!game.legal.length ? "合法手なし" : null);
     return (
         <main className="flex h-full flex-col">
@@ -394,7 +400,7 @@ function App() {
                             key={game.revision + "-" + playing}
                             game={game}
                             position={position}
-                            variations={showArrows && result?.at === game.current ? result.variations : undefined}
+                            variations={showArrows ? variations : undefined}
                             play={(move) => run(() => commitMove(move, null))}
                             flipped={flipped}
                         />
@@ -466,6 +472,7 @@ function App() {
 
                                 {searching && !result && "探索中…"}
                                 {!result &&
+                                    !saved &&
                                     !error &&
                                     !searching &&
                                     (playing
@@ -473,26 +480,33 @@ function App() {
                                         : analyzing
                                           ? outcome || "指し手を選んでください。"
                                           : "「検討」で現在の局面の評価値と読み筋を表示します。")}
-                                {result && (
+                                {(result || saved) && (
                                     <>
                                         <div>
-                                            {result.at ? result.at + " 手目の局面" : "開始局面"} ・ {result.side}視点
+                                            {resultPly ? resultPly + " 手目の局面" : "開始局面"} ・{" "}
+                                            {result?.side ?? "先手"}視点
+                                            {saved && (
+                                                <span className="ml-2 text-sm text-emerald-800">保存済みの解析</span>
+                                            )}
                                         </div>
-                                        <div
-                                            className="flex flex-wrap gap-x-4 bg-slate-50 px-2 py-1 text-sm tabular-nums">
-                                            {searching && <span className="text-blue-800">途中経過</span>}
-                                            <span title="完了した深さ / 静止探索を含むその反復の最大手数">
-                                                深さ {result.depth} / {result.seldepth}
-                                            </span>
-                                            <span>探索時間 {(result.elapsed_ms / 1000).toFixed(2)} 秒</span>
-                                            <span>探索局面数 {result.nodes.toLocaleString("ja-JP")}</span>
-                                            <span title="1秒あたりの探索局面数">
-                                                NPS {result.nps.toLocaleString("ja-JP")}
-                                            </span>
-                                            <span>ハッシュ使用率 {(result.hashfull / 10).toFixed(1)}%</span>
-                                        </div>
+                                        {result && (
+                                            <div
+                                                className="flex flex-wrap gap-x-4 bg-slate-50 px-2 py-1 text-sm
+                                                    tabular-nums">
+                                                {searching && <span className="text-blue-800">途中経過</span>}
+                                                <span title="完了した深さ / 静止探索を含むその反復の最大手数">
+                                                    深さ {result.depth} / {result.seldepth}
+                                                </span>
+                                                <span>探索時間 {(result.elapsed_ms / 1000).toFixed(2)} 秒</span>
+                                                <span>探索局面数 {result.nodes.toLocaleString("ja-JP")}</span>
+                                                <span title="1秒あたりの探索局面数">
+                                                    NPS {result.nps.toLocaleString("ja-JP")}
+                                                </span>
+                                                <span>ハッシュ使用率 {(result.hashfull / 10).toFixed(1)}%</span>
+                                            </div>
+                                        )}
                                         <ol className="divide-y divide-slate-200 text-sm">
-                                            {result.variations.map((line, index) => (
+                                            {variations.map((line, index) => (
                                                 <li key={line.mfen}>
                                                     <button
                                                         type="button"

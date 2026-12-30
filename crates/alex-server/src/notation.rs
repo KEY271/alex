@@ -136,6 +136,22 @@ pub fn play(p: &mut Position, mv: Move, legal: &[Move]) -> Notation {
     }
 }
 
+/// Resolve a saved label using the same disambiguation and check markers as play.
+pub fn play_text(p: &mut Position, text: &str, legal: &[Move]) -> Option<(Move, Notation)> {
+    let action = text.trim_end_matches(['+', '#']);
+    for &mv in legal {
+        if mv != MOVE_DEMISE && !action.ends_with(&square(get_to(mv))) {
+            continue;
+        }
+        let label = play(p, mv, legal);
+        if label.text == text {
+            return Some((mv, label));
+        }
+        p.undo_move(mv);
+    }
+    None
+}
+
 pub fn outcome(p: &Position, no_moves: bool) -> Option<&'static str> {
     let loser = match p.repetition() {
         Some(Repetition::Draw) => return Some("千日手"),
