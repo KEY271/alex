@@ -70,6 +70,7 @@ just run
 - [ルール](docs/rules.md)・[局面と指し手の表記（MFEN）](docs/mfen.md)
 - [内部構成と API](docs/architecture.md)・[探索の検証](docs/search-experiments.md)
 - [評価関数の学習と対戦](docs/training.md)・[NNUE と終盤補正](docs/nnue.md)・[整数版 NNUE](docs/nnue-v2.md)
+- [評価関数の変遷](docs/history.md)・[Stage 7 の学習とモデル比較](docs/stage7.md)
 
 ## 開発
 
